@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Quick Awake",
+    "description": "Win+Shift+Z keeps a small window at the top of the screen: pick or create a session, send with ↑ or close with ×, drag it with the mouse and see the last conversation's token usage. New sessions default to Chat mode, the default model and low reasoning; change the shortcut and these defaults in Settings → Quick Awake.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,1844 @@
+// Quick Awake native companion. Owns one global hotkey and one small always-on-top input window.
+// The companion holds no session logic: it talks to the Host plugin over an authenticated loopback socket.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Timer = System.Windows.Forms.Timer;
+
+namespace QuickAwakeHelper
+{
+    internal static class Native
+    {
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+        [DllImport("imm32.dll")]
+        public static extern IntPtr ImmGetContext(IntPtr hWnd);
+        [DllImport("imm32.dll", CharSet = CharSet.Unicode)]
+        public static extern int ImmGetCompositionString(IntPtr hIMC, int dwIndex, IntPtr lpBuf, int dwBufLen);
+        [DllImport("imm32.dll")]
+        public static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder name, int max);
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        public static extern bool BringWindowToTop(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, string lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+    }
+
+    internal sealed class Bridge
+    {
+        public delegate void StateHandler(Dictionary<string, object> state);
+        public delegate void HostRequestHandler(string method, Dictionary<string, object> parameters, Action<Dictionary<string, object>, string, string> respond);
+
+        private readonly string hostName;
+        private readonly int port;
+        private readonly string token;
+        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+        private readonly object writeLock = new object();
+        private readonly object pendingLock = new object();
+        private readonly Dictionary<string, Action<Dictionary<string, object>>> pending = new Dictionary<string, Action<Dictionary<string, object>>>();
+        private TcpClient client;
+        private StreamReader reader;
+        private StreamWriter writer;
+        private int sequence;
+        private bool disconnectedRaised;
+
+        public event StateHandler StateReceived;
+        public event HostRequestHandler RequestReceived;
+        public event Action Disconnected;
+
+        public Bridge(string hostName, int port, string token)
+        {
+            this.hostName = hostName;
+            this.port = port;
+            this.token = token;
+            this.serializer.MaxJsonLength = 4000000;
+            this.serializer.RecursionLimit = 32;
+        }
+
+        public void Connect()
+        {
+            client = new TcpClient();
+            client.NoDelay = true;
+            client.Connect(hostName, port);
+            NetworkStream stream = client.GetStream();
+            reader = new StreamReader(stream, new UTF8Encoding(false), false, 65536);
+            writer = new StreamWriter(stream, new UTF8Encoding(false), 65536);
+            writer.NewLine = "\n";
+            writer.AutoFlush = true;
+            Dictionary<string, object> hello = new Dictionary<string, object>();
+            hello["type"] = "hello";
+            hello["token"] = token;
+            hello["version"] = 1;
+            Send(hello);
+            Thread thread = new Thread(ReadLoop);
+            thread.IsBackground = true;
+            thread.Name = "quick-awake-bridge";
+            thread.Start();
+        }
+
+        private void ReadLoop()
+        {
+            try
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (line.Length > 4000000) continue;
+                    if (line.Length == 0) continue;
+                    Dictionary<string, object> message;
+                    try { message = serializer.Deserialize<Dictionary<string, object>>(line); }
+                    catch { continue; }
+                    if (message != null) HandleMessage(message);
+                }
+            }
+            catch { }
+            finally
+            {
+                if (!disconnectedRaised)
+                {
+                    disconnectedRaised = true;
+                    Action handler = Disconnected;
+                    if (handler != null) { try { handler(); } catch { } }
+                }
+            }
+        }
+
+        private void HandleMessage(Dictionary<string, object> message)
+        {
+            string type = GetString(message, "type");
+            if (type == "state")
+            {
+                StateHandler handler = StateReceived;
+                if (handler != null) { try { handler(message); } catch { } }
+                return;
+            }
+            if (type == "response")
+            {
+                string id = GetString(message, "id");
+                Action<Dictionary<string, object>> callback = null;
+                if (id != null)
+                {
+                    lock (pendingLock)
+                    {
+                        if (pending.ContainsKey(id)) { callback = pending[id]; pending.Remove(id); }
+                    }
+                }
+                if (callback != null) { try { callback(message); } catch { } }
+                return;
+            }
+            if (type == "request")
+            {
+                string id = GetString(message, "id");
+                string method = GetString(message, "method");
+                object rawParams;
+                Dictionary<string, object> parameters = null;
+                if (message.TryGetValue("params", out rawParams)) parameters = rawParams as Dictionary<string, object>;
+                if (parameters == null) parameters = new Dictionary<string, object>();
+                Action<Dictionary<string, object>, string, string> respond = delegate(Dictionary<string, object> payload, string errorCode, string errorMessage)
+                {
+                    Dictionary<string, object> reply = new Dictionary<string, object>();
+                    reply["type"] = "response";
+                    reply["id"] = id;
+                    reply["ok"] = errorCode == null;
+                    if (payload != null) reply["value"] = payload;
+                    if (errorCode != null)
+                    {
+                        Dictionary<string, object> error = new Dictionary<string, object>();
+                        error["code"] = errorCode;
+                        error["message"] = errorMessage == null ? errorCode : errorMessage;
+                        reply["error"] = error;
+                    }
+                    Send(reply);
+                };
+                HostRequestHandler handler = RequestReceived;
+                if (handler == null) { respond(null, "unavailable", "No handler is registered."); return; }
+                try { handler(method, parameters, respond); }
+                catch (Exception ex) { respond(null, "internal", ex.Message); }
+            }
+        }
+
+        public void Request(string method, Dictionary<string, object> parameters, Action<Dictionary<string, object>> callback)
+        {
+            string id = "c" + Interlocked.Increment(ref sequence).ToString(CultureInfo.InvariantCulture);
+            if (callback != null) { lock (pendingLock) { pending[id] = callback; } }
+            Dictionary<string, object> message = new Dictionary<string, object>();
+            message["type"] = "request";
+            message["id"] = id;
+            message["method"] = method;
+            message["params"] = parameters == null ? new Dictionary<string, object>() : parameters;
+            try { Send(message); }
+            catch
+            {
+                Action<Dictionary<string, object>> cb = null;
+                if (callback != null)
+                {
+                    lock (pendingLock)
+                    {
+                        if (pending.ContainsKey(id)) { cb = pending[id]; pending.Remove(id); }
+                    }
+                }
+                if (cb != null)
+                {
+                    Dictionary<string, object> failure = new Dictionary<string, object>();
+                    failure["ok"] = false;
+                    Dictionary<string, object> error = new Dictionary<string, object>();
+                    error["code"] = "quick-awake/transport";
+                    error["message"] = "The Host connection closed.";
+                    failure["error"] = error;
+                    try { cb(failure); } catch { }
+                }
+            }
+        }
+
+        private void Send(Dictionary<string, object> message)
+        {
+            string line = serializer.Serialize(message);
+            lock (writeLock)
+            {
+                if (writer == null) throw new InvalidOperationException("Bridge is not connected.");
+                writer.WriteLine(line);
+            }
+        }
+
+        public static string GetString(Dictionary<string, object> dictionary, string key)
+        {
+            object value;
+            if (dictionary != null && dictionary.TryGetValue(key, out value) && value is string) return (string)value;
+            return null;
+        }
+
+        public static Dictionary<string, object> GetObject(Dictionary<string, object> dictionary, string key)
+        {
+            object value;
+            if (dictionary != null && dictionary.TryGetValue(key, out value)) return value as Dictionary<string, object>;
+            return null;
+        }
+
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            string portText = null;
+            string token = null;
+            string pidText = null;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] == "--port" && i + 1 < args.Length) portText = args[++i];
+                else if (args[i] == "--token" && i + 1 < args.Length) token = args[++i];
+                else if (args[i] == "--pid" && i + 1 < args.Length) pidText = args[++i];
+            }
+            int port;
+            if (portText == null || token == null || !int.TryParse(portText, NumberStyles.Integer, CultureInfo.InvariantCulture, out port)) return;
+            uint dshPid = 0;
+            if (pidText != null) uint.TryParse(pidText, NumberStyles.Integer, CultureInfo.InvariantCulture, out dshPid);
+
+            try { Native.SetProcessDPIAware(); } catch { }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            Bridge bridge;
+            try { bridge = new Bridge("127.0.0.1", port, token); }
+            catch { return; }
+            QuickForm form = new QuickForm(bridge, dshPid);
+
+            bridge.StateReceived += delegate(Dictionary<string, object> state)
+            {
+                try
+                {
+                    if (!form.IsDisposed) form.BeginInvoke(new Action(delegate { form.ApplyState(state); }));
+                }
+                catch { }
+            };
+            bridge.RequestReceived += delegate(string method, Dictionary<string, object> parameters, Action<Dictionary<string, object>, string, string> respond)
+            {
+                if (method != "setShortcut") { respond(null, "unsupported", "Unsupported method."); return; }
+                try
+                {
+                    if (!form.IsDisposed) form.BeginInvoke(new Action(delegate { form.HandleSetShortcut(parameters, respond); }));
+                    else respond(null, "unavailable", "The window is unavailable.");
+                }
+                catch { respond(null, "unavailable", "The window is unavailable."); }
+            };
+            bridge.Disconnected += delegate
+            {
+                try
+                {
+                    if (!form.IsDisposed) form.BeginInvoke(new Action(delegate { Application.ExitThread(); }));
+                    else Application.ExitThread();
+                }
+                catch { }
+            };
+            try { bridge.Connect(); }
+            catch { return; }
+            try { form.BeginInvoke(new Action(delegate { if (!form.IsDisposed) form.ShowInitial(); })); }
+            catch { }
+            Application.Run();
+        }
+    }
+
+    internal sealed class QuickForm : Form
+    {
+        private enum Mode { Input, Sending, Sent }
+
+        private const int HotkeyId = 1;
+        private const uint ModAlt = 0x0001;
+        private const uint ModControl = 0x0002;
+        private const uint ModShift = 0x0004;
+        private const uint ModWin = 0x0008;
+        private const uint ModNoRepeat = 0x4000;
+
+        private readonly Bridge bridge;
+        private readonly uint dshPid;
+        private readonly PlaceholderTextBox input;
+        private readonly Font bodyFont;
+        private readonly Font hintFont;
+        private readonly Font kbdFont;
+        private readonly Font sentFont;
+        private readonly Font errorFont;
+        private readonly Font replyFont;
+        private readonly Font rowFont;
+        private readonly Timer sentTimer;
+
+        private Mode mode = Mode.Input;
+        private bool available = true;
+        private string activeSessionId = null;
+        private string activeTitle = null;
+        private string errorMessage = null;
+        private bool errorRetry = false;
+        private bool errorNoSession = false;
+        private bool linkFocused = false;
+        private bool registered = false;
+        private string currentShortcut = null;
+        private string sentTitle = null;
+        private Rectangle linkRect = Rectangle.Empty;
+        private Rectangle retryRect = Rectangle.Empty;
+        private Rectangle replyRect = Rectangle.Empty;
+        private Rectangle targetRect = Rectangle.Empty;
+        private Rectangle newRect = Rectangle.Empty;
+        private Rectangle pickerRect = Rectangle.Empty;
+        private Rectangle sendRect = Rectangle.Empty;
+        private Rectangle closeRect = Rectangle.Empty;
+        private long usageTokens = -1;
+        private bool dragging = false;
+        private Point dragStartScreen = Point.Empty;
+        private Point dragStartLocation = Point.Empty;
+        private bool userPositioned = false;
+        private readonly List<Rectangle> pickerRowRects = new List<Rectangle>();
+        private readonly List<Dictionary<string, object>> sessions = new List<Dictionary<string, object>>();
+        private string viewingSessionId = null;
+        private string replyStatus = null;
+        private string replyText = "";
+        private bool pickerOpen = false;
+        private int pickerIndex = 0;
+        private int pickerScroll = 0;
+        private bool creatingSession = false;
+        private bool refreshingSessions = false;
+        private const int PickerVisibleRows = 7;
+
+        private Color colorBg = Color.FromArgb(32, 32, 36);
+        private Color colorBorder = Color.FromArgb(58, 58, 65);
+        private Color colorBorderStrong = Color.FromArgb(82, 82, 90);
+        private Color colorText = Color.FromArgb(244, 244, 245);
+        private Color colorMuted = Color.FromArgb(157, 157, 168);
+        private Color colorBrand = Color.FromArgb(110, 168, 255);
+        private Color colorError = Color.FromArgb(255, 139, 139);
+        private Color colorSuccess = Color.FromArgb(123, 216, 143);
+
+        private int sequenceOfShows = 0;
+
+        public QuickForm(Bridge bridge, uint dshPid)
+        {
+            this.bridge = bridge;
+            this.dshPid = dshPid;
+            bodyFont = MakeFont(12f, FontStyle.Regular);
+            hintFont = MakeFont(9f, FontStyle.Regular);
+            kbdFont = MakeFont(8f, FontStyle.Regular);
+            sentFont = MakeFont(9.75f, FontStyle.Regular);
+            errorFont = MakeFont(9f, FontStyle.Regular);
+            replyFont = MakeFont(10.5f, FontStyle.Regular);
+            rowFont = MakeFont(9.5f, FontStyle.Regular);
+
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            KeyPreview = true;
+            BackColor = colorBg;
+            Text = "快捷唤醒";
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+
+            input = new PlaceholderTextBox();
+            input.Placeholder = "问 DSH 任何事…";
+            input.PlaceholderColor = colorMuted;
+            input.Multiline = true;
+            input.AcceptsReturn = true;
+            input.AcceptsTab = false;
+            input.BorderStyle = BorderStyle.None;
+            input.WordWrap = true;
+            input.ScrollBars = ScrollBars.None;
+            input.MaxLength = 50000;
+            input.ShortcutsEnabled = true;
+            input.Font = bodyFont;
+            input.BackColor = colorBg;
+            input.ForeColor = colorText;
+            input.ImeMode = ImeMode.NoControl;
+            input.KeyDown += InputKeyDown;
+            input.TextChanged += InputTextChanged;
+            input.GotFocus += delegate { Invalidate(); };
+            input.LostFocus += delegate { Invalidate(); };
+            input.MouseWheel += PickerMouseWheel;
+            Controls.Add(input);
+
+            sentTimer = new Timer();
+            sentTimer.Interval = 1200;
+            sentTimer.Tick += SentTimerTick;
+
+            FormClosing += FormClosingHandler;
+            MouseMove += FormMouseMove;
+            MouseDown += FormMouseDown;
+            MouseUp += FormMouseUp;
+            MouseCaptureChanged += delegate { dragging = false; };
+            MouseWheel += PickerMouseWheel;
+            KeyDown += FormKeyDown;
+            Resize += delegate { ApplyRegion(); };
+
+            CreateControl();
+            IntPtr handle = Handle;
+            Relayout();
+        }
+
+        private static Font MakeFont(float size, FontStyle style)
+        {
+            string[] families = new string[] { "Microsoft YaHei UI", "Segoe UI", "Tahoma" };
+            for (int i = 0; i < families.Length; i++)
+            {
+                try
+                {
+                    Font font = new Font(families[i], size, style, GraphicsUnit.Point);
+                    if (font.Name == families[i]) return font;
+                    font.Dispose();
+                }
+                catch { }
+            }
+            return new Font(SystemFonts.MessageBoxFont.FontFamily, size, style, GraphicsUnit.Point);
+        }
+
+        private float S
+        {
+            get
+            {
+                int dpi = DeviceDpi;
+                if (dpi <= 0) dpi = 96;
+                return dpi / 96f;
+            }
+        }
+
+        private int Px(float value)
+        {
+            return (int)Math.Round(value * S);
+        }
+
+        private bool HasActive()
+        {
+            return !string.IsNullOrEmpty(activeSessionId);
+        }
+
+        private static GraphicsPath Rounded(Rectangle rect, int radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            int d = Math.Max(1, radius * 2);
+            if (d > rect.Width) d = rect.Width;
+            if (d > rect.Height) d = rect.Height;
+            if (d <= 1) { path.AddRectangle(rect); return path; }
+            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        private void ApplyRegion()
+        {
+            if (Width <= 0 || Height <= 0) return;
+            try
+            {
+                using (GraphicsPath path = Rounded(new Rectangle(0, 0, Width, Height), Px(16f)))
+                {
+                    Region old = Region;
+                    Region = new Region(path);
+                    if (old != null) old.Dispose();
+                }
+            }
+            catch { }
+        }
+
+        private static int LineHeight(Font font)
+        {
+            return TextRenderer.MeasureText("国Ag", font).Height;
+        }
+
+        private static int MeasureHeight(string text, Font font, int width)
+        {
+            int line = LineHeight(font);
+            if (string.IsNullOrEmpty(text)) return line;
+            Size measured = TextRenderer.MeasureText(text + " ", font, new Size(width, int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix);
+            return Math.Max(line, measured.Height);
+        }
+
+        private bool HasReply()
+        {
+            return !string.IsNullOrEmpty(replyStatus);
+        }
+
+        private string ReplyBody()
+        {
+            if (replyStatus == "thinking") return "正在思考…";
+            if (!string.IsNullOrEmpty(replyText)) return replyText;
+            if (replyStatus == "error") return "获取回复失败。";
+            if (replyStatus == "done") return "（空回复）";
+            return "…";
+        }
+
+        private void Relayout()
+        {
+            int width = Px(460f);
+            int pad = Px(16f);
+            int top = Px(14f);
+            int bottom = Px(10f);
+            int buttonSize = Px(27f);
+            int buttonGap = Px(6f);
+            int buttonInputGap = Px(8f);
+            // The send / close buttons sit to the right of the composer.
+            int inputWidth = width - pad * 2 - (buttonSize * 2 + buttonGap + buttonInputGap);
+
+            // The window is docked to the top of the screen. The reply card is
+            // drawn above the composer; the window keeps its top edge and grows
+            // downward from it, so the composer moves down while a reply is shown.
+            int labelH = LineHeight(hintFont);
+            int replyLineH = LineHeight(replyFont);
+            if (HasReply())
+            {
+                int replyW = width - Px(24f);
+                int innerPad = Px(14f);
+                int textW = Math.Max(Px(80f), replyW - innerPad * 2);
+                int measuredReply = MeasureHeight(ReplyBody(), replyFont, textW);
+                int lines = Math.Max(1, (int)Math.Round((double)measuredReply / replyLineH));
+                int shownLines = Math.Min(4, lines);
+                int textH = shownLines * replyLineH;
+                int panelH = Px(10f) + labelH + Px(4f) + textH + Px(11f);
+                replyRect = new Rectangle(Px(12f), Px(12f), replyW, panelH);
+            }
+            else
+            {
+                replyRect = Rectangle.Empty;
+            }
+            int baseTop = HasReply() ? replyRect.Bottom + Px(12f) : 0;
+
+            input.Left = pad;
+            input.Top = baseTop + top;
+            input.Width = inputWidth;
+            input.ReadOnly = mode == Mode.Sending;
+            input.Visible = true;
+
+            int line = LineHeight(bodyFont);
+            int measuredInput = MeasureHeight(input.Text, bodyFont, inputWidth);
+            int inputLines = Math.Max(1, (int)Math.Round((double)measuredInput / line));
+            int shownInput = Math.Min(6, inputLines);
+            int inputHeight = Math.Max(line, shownInput * line) + Px(2f);
+            input.Height = inputHeight;
+
+            int btnTop = input.Top + Math.Max(0, inputHeight - buttonSize);
+            sendRect = new Rectangle(width - pad - buttonSize * 2 - buttonGap, btnTop, buttonSize, buttonSize);
+            closeRect = new Rectangle(width - pad - buttonSize, btnTop, buttonSize, buttonSize);
+
+            int targetTop = input.Top + inputHeight + Px(7f);
+            int targetH = Px(24f);
+            int newW = Px(96f);
+            int newH = Px(22f);
+            newRect = new Rectangle(width - pad - newW, targetTop + (targetH - newH) / 2, newW, newH);
+            targetRect = new Rectangle(pad, targetTop, Math.Max(Px(80f), newRect.Left - Px(8f) - pad), targetH);
+            int hintTop = targetTop + targetH + Px(3f);
+            int hintH = Px(18f);
+            int cursorY = hintTop + hintH;
+            if (errorMessage != null) cursorY += Px(6f) + Px(18f);
+
+            if (pickerOpen)
+            {
+                int rowH = Px(30f);
+                int visible = Math.Min(PickerVisibleRows, Math.Max(1, sessions.Count));
+                int listH = Px(8f) + visible * rowH + Px(8f);
+                pickerRect = new Rectangle(targetRect.Left, cursorY + Px(6f), targetRect.Width, listH);
+                cursorY = pickerRect.Bottom;
+            }
+            else
+            {
+                pickerRect = Rectangle.Empty;
+            }
+            int total = cursorY + bottom;
+
+            SuspendLayout();
+            ClientSize = new Size(width, total);
+            ResumeLayout(false);
+            ApplyRegion();
+
+            if (Visible) ClampToScreen();
+        }
+
+        private void ClampToScreen()
+        {
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            int x = Left;
+            int y = Top;
+            if (x + Width > area.Right) x = area.Right - Width;
+            if (y + Height > area.Bottom) y = area.Bottom - Height;
+            if (x < area.Left) x = area.Left;
+            if (y < area.Top) y = area.Top;
+            if (x != Left || y != Top) Location = new Point(x, y);
+        }
+
+        private void SendHostRequest(string method, Dictionary<string, object> parameters, Action<Dictionary<string, object>> onResponse)
+        {
+            bridge.Request(method, parameters == null ? new Dictionary<string, object>() : parameters, delegate(Dictionary<string, object> response)
+            {
+                try
+                {
+                    if (!IsDisposed) BeginInvoke(new Action(delegate { if (!IsDisposed) onResponse(response); }));
+                }
+                catch { }
+            });
+        }
+
+        private static bool ResponseOk(Dictionary<string, object> response)
+        {
+            object raw;
+            return response != null && response.TryGetValue("ok", out raw) && raw is bool && (bool)raw;
+        }
+
+        private static string ResponseError(Dictionary<string, object> response)
+        {
+            Dictionary<string, object> error = Bridge.GetObject(response, "error");
+            string message = error == null ? null : Bridge.GetString(error, "message");
+            return string.IsNullOrEmpty(message) ? "" : message;
+        }
+
+        private void EnsurePickerVisible()
+        {
+            if (pickerIndex < 0) pickerIndex = 0;
+            if (pickerIndex >= sessions.Count) pickerIndex = Math.Max(0, sessions.Count - 1);
+            int maxScroll = Math.Max(0, sessions.Count - PickerVisibleRows);
+            if (pickerIndex < pickerScroll) pickerScroll = pickerIndex;
+            if (pickerIndex >= pickerScroll + PickerVisibleRows) pickerScroll = pickerIndex - PickerVisibleRows + 1;
+            if (pickerScroll > maxScroll) pickerScroll = maxScroll;
+            if (pickerScroll < 0) pickerScroll = 0;
+        }
+
+        private void SyncPickerToTarget()
+        {
+            pickerIndex = 0;
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                string id = Bridge.GetString(sessions[i], "sessionId");
+                if (HasActive() && id == activeSessionId) { pickerIndex = i; break; }
+            }
+            pickerScroll = 0;
+            EnsurePickerVisible();
+        }
+
+        private void OpenPicker()
+        {
+            if (!available || mode != Mode.Input) return;
+            if (pickerOpen) { ClosePicker(); return; }
+            pickerOpen = true;
+            errorMessage = null;
+            errorRetry = false;
+            errorNoSession = false;
+            SyncPickerToTarget();
+            Relayout();
+            Invalidate();
+            RequestRefreshSessions();
+        }
+
+        private void ClosePicker()
+        {
+            if (!pickerOpen) return;
+            pickerOpen = false;
+            Relayout();
+            Invalidate();
+            if (mode == Mode.Input) input.Focus();
+        }
+
+        private void RequestRefreshSessions()
+        {
+            if (refreshingSessions) return;
+            refreshingSessions = true;
+            SendHostRequest("refreshSessions", null, delegate(Dictionary<string, object> response)
+            {
+                refreshingSessions = false;
+                if (ResponseOk(response))
+                {
+                    Dictionary<string, object> value = Bridge.GetObject(response, "value");
+                    if (value != null) ApplyState(value);
+                }
+                if (pickerOpen) Invalidate();
+            });
+        }
+
+        private void MovePicker(int delta)
+        {
+            if (sessions.Count == 0) return;
+            pickerIndex = Math.Max(0, Math.Min(sessions.Count - 1, pickerIndex + delta));
+            EnsurePickerVisible();
+            Invalidate();
+        }
+
+        private void ScrollPicker(int delta)
+        {
+            if (sessions.Count == 0) return;
+            int maxScroll = Math.Max(0, sessions.Count - PickerVisibleRows);
+            int next = Math.Max(0, Math.Min(maxScroll, pickerScroll + delta));
+            if (next == pickerScroll) return;
+            pickerScroll = next;
+            Invalidate();
+        }
+
+        private void PickerMouseWheel(object sender, MouseEventArgs e)
+        {
+            if (!pickerOpen) return;
+            ScrollPicker(e.Delta > 0 ? -3 : 3);
+        }
+
+        private int PickerRowAt(Point point)
+        {
+            for (int i = 0; i < pickerRowRects.Count; i++)
+            {
+                if (pickerRowRects[i].Contains(point)) return i;
+            }
+            return -1;
+        }
+
+        private void ChooseSession(int index)
+        {
+            if (index < 0 || index >= sessions.Count) return;
+            string id = Bridge.GetString(sessions[index], "sessionId");
+            if (string.IsNullOrEmpty(id)) return;
+            pickerOpen = false;
+            errorMessage = null;
+            errorRetry = false;
+            errorNoSession = false;
+            Relayout();
+            Invalidate();
+            Dictionary<string, object> parameters = new Dictionary<string, object>();
+            parameters["sessionId"] = id;
+            SendHostRequest("selectSession", parameters, delegate(Dictionary<string, object> response)
+            {
+                if (ResponseOk(response))
+                {
+                    Dictionary<string, object> value = Bridge.GetObject(response, "value");
+                    if (value != null) ApplyState(value);
+                }
+                else
+                {
+                    errorMessage = "切换会话失败：" + ResponseError(response);
+                    Relayout();
+                    Invalidate();
+                }
+                if (mode == Mode.Input) input.Focus();
+            });
+        }
+
+        private void NewSession()
+        {
+            if (!available || mode != Mode.Input || creatingSession) return;
+            creatingSession = true;
+            pickerOpen = false;
+            errorMessage = null;
+            errorRetry = false;
+            errorNoSession = false;
+            Relayout();
+            Invalidate();
+            SendHostRequest("newSession", null, delegate(Dictionary<string, object> response)
+            {
+                creatingSession = false;
+                if (ResponseOk(response))
+                {
+                    Dictionary<string, object> value = Bridge.GetObject(response, "value");
+                    if (value != null) ApplyState(value);
+                }
+                else
+                {
+                    errorMessage = "新建会话失败：" + ResponseError(response);
+                }
+                Relayout();
+                Invalidate();
+                if (mode == Mode.Input) input.Focus();
+            });
+        }
+
+        private bool IsComposing()
+        {
+            IntPtr context = Native.ImmGetContext(input.Handle);
+            if (context == IntPtr.Zero) return false;
+            try
+            {
+                int length = Native.ImmGetCompositionString(context, 0x0008, IntPtr.Zero, 0);
+                return length > 0;
+            }
+            finally
+            {
+                Native.ImmReleaseContext(input.Handle, context);
+            }
+        }
+
+        private void InputKeyDown(object sender, KeyEventArgs e)
+        {
+            if (pickerOpen) return;
+            if (e.KeyCode != Keys.Enter) return;
+            if ((Control.ModifierKeys & Keys.Shift) == Keys.Shift) return;
+            if (IsComposing()) return;
+            e.SuppressKeyPress = true;
+            e.Handled = true;
+            HandleEnter();
+        }
+
+        private void HandleEnter()
+        {
+            if (mode != Mode.Input) return;
+            if (pickerOpen) { ChooseSession(pickerIndex); return; }
+            if (!available) return;
+            if (!HasActive()) { OpenPicker(); return; }
+            Submit();
+        }
+
+        private bool SendButtonActive()
+        {
+            return mode == Mode.Input && available && input.Text.Trim().Length > 0;
+        }
+
+        private void OnSendButton()
+        {
+            if (!SendButtonActive()) return;
+            if (!HasActive()) { OpenPicker(); return; }
+            Submit();
+        }
+
+        private void InputTextChanged(object sender, EventArgs e)
+        {
+            if (mode == Mode.Sent || mode == Mode.Sending) return;
+            if (errorMessage != null)
+            {
+                errorMessage = null;
+                errorRetry = false;
+                errorNoSession = false;
+            }
+            if (linkFocused) linkFocused = false;
+            Relayout();
+            Invalidate();
+        }
+
+        private void FormKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                if (IsComposing()) return;
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                if (pickerOpen) ClosePicker(); else HideQuick();
+                return;
+            }
+            if (!pickerOpen) return;
+            if (e.KeyCode == Keys.Down) { e.Handled = true; e.SuppressKeyPress = true; MovePicker(1); return; }
+            if (e.KeyCode == Keys.Up) { e.Handled = true; e.SuppressKeyPress = true; MovePicker(-1); return; }
+            if (e.KeyCode == Keys.PageDown) { e.Handled = true; e.SuppressKeyPress = true; MovePicker(PickerVisibleRows); return; }
+            if (e.KeyCode == Keys.PageUp) { e.Handled = true; e.SuppressKeyPress = true; MovePicker(-PickerVisibleRows); return; }
+            if (e.KeyCode == Keys.Enter)
+            {
+                if (IsComposing()) return;
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                ChooseSession(pickerIndex);
+            }
+        }
+
+        private void FormClosingHandler(object sender, FormClosingEventArgs e)
+        {
+            e.Cancel = true;
+            HideQuick();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0312 && m.WParam.ToInt32() == HotkeyId)
+            {
+                ShowQuick();
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        /// <summary>Shows the resident window at startup without stealing focus from DSH.</summary>
+        public void ShowInitial()
+        {
+            if (!IsDisposed) ShowQuick(false);
+        }
+
+        private void ShowQuick(bool activate = true)
+        {
+            sentTimer.Stop();
+            if (mode == Mode.Sent) mode = Mode.Input;
+            if (mode == Mode.Input)
+            {
+                errorMessage = null;
+                errorRetry = false;
+                errorNoSession = false;
+            }
+            linkFocused = false;
+            pickerOpen = false;
+            Relayout();
+
+            // Resident at the top edge of the primary screen until the user drags it;
+            // a dragged location is kept for the rest of this run, across hide/show.
+            if (userPositioned)
+            {
+                ClampToScreen();
+            }
+            else
+            {
+                Rectangle area = Screen.PrimaryScreen.WorkingArea;
+                int x = area.Left + Math.Max(0, (area.Width - Width) / 2);
+                int y = area.Top;
+                Location = new Point(x, y);
+                ClampToScreen();
+            }
+            sequenceOfShows++;
+
+            if (!Visible) Show();
+            TopMost = true;
+            if (activate)
+            {
+                Activate();
+                BringToFront();
+                if (mode != Mode.Sent) input.Focus();
+            }
+            Invalidate();
+            if (available) RequestRefreshSessions();
+        }
+
+        private void HideQuick()
+        {
+            sentTimer.Stop();
+            if (mode == Mode.Sent) mode = Mode.Input;
+            pickerOpen = false;
+            Hide();
+        }
+
+        private void SentTimerTick(object sender, EventArgs e)
+        {
+            sentTimer.Stop();
+            if (mode == Mode.Sent) HideQuick();
+        }
+
+        public void ApplyState(Dictionary<string, object> state)
+        {
+            if (state == null) return;
+            bool replyBefore = HasReply();
+            object raw;
+            if (state.TryGetValue("available", out raw) && raw is bool) available = (bool)raw;
+            activeSessionId = null;
+            activeTitle = null;
+            Dictionary<string, object> active = Bridge.GetObject(state, "active");
+            if (active != null)
+            {
+                activeSessionId = Bridge.GetString(active, "sessionId");
+                activeTitle = Bridge.GetString(active, "title");
+            }
+            if (string.IsNullOrEmpty(activeSessionId)) { activeSessionId = null; activeTitle = null; }
+            viewingSessionId = Bridge.GetString(state, "viewingSessionId");
+
+            sessions.Clear();
+            object rawSessions;
+            if (state.TryGetValue("sessions", out rawSessions) && rawSessions is System.Collections.IEnumerable && !(rawSessions is string))
+            {
+                // JavaScriptSerializer hands JSON arrays back as ArrayList in this exe.
+                foreach (object item in (System.Collections.IEnumerable)rawSessions)
+                {
+                    Dictionary<string, object> row = item as Dictionary<string, object>;
+                    if (row != null) sessions.Add(row);
+                }
+            }
+            // The target can be older than the most recent page of history; keep it
+            // visible in the picker even when the Host list did not include it.
+            if (activeSessionId != null)
+            {
+                bool inList = false;
+                for (int i = 0; i < sessions.Count; i++)
+                {
+                    if (Bridge.GetString(sessions[i], "sessionId") == activeSessionId) { inList = true; break; }
+                }
+                if (!inList)
+                {
+                    Dictionary<string, object> pinnedRow = new Dictionary<string, object>();
+                    pinnedRow["sessionId"] = activeSessionId;
+                    pinnedRow["title"] = string.IsNullOrEmpty(activeTitle) ? "当前会话" : activeTitle;
+                    pinnedRow["running"] = false;
+                    sessions.Insert(0, pinnedRow);
+                }
+            }
+            EnsurePickerVisible();
+
+            Dictionary<string, object> reply = Bridge.GetObject(state, "reply");
+            if (reply == null)
+            {
+                replyStatus = null;
+                replyText = "";
+            }
+            else
+            {
+                string status = Bridge.GetString(reply, "status");
+                string text = Bridge.GetString(reply, "text");
+                replyStatus = string.IsNullOrEmpty(status) ? null : status;
+                replyText = text == null ? "" : text;
+            }
+
+            long nextUsageTokens = -1;
+            Dictionary<string, object> usage = Bridge.GetObject(state, "usage");
+            if (usage != null)
+            {
+                object rawTokens;
+                if (usage.TryGetValue("tokens", out rawTokens) && rawTokens != null)
+                {
+                    try { nextUsageTokens = Convert.ToInt64(rawTokens, CultureInfo.InvariantCulture); }
+                    catch { nextUsageTokens = -1; }
+                }
+            }
+            usageTokens = nextUsageTokens;
+
+            if (HasActive() || !available)
+            {
+                linkFocused = false;
+                if (errorNoSession) { errorMessage = null; errorNoSession = false; errorRetry = false; }
+            }
+            Dictionary<string, object> tokens = Bridge.GetObject(state, "tokens");
+            if (tokens != null) ApplyTokens(tokens);
+            bool replyAfter = HasReply();
+            Relayout();
+            Invalidate();
+        }
+
+        private static int ParseChannel(string text)
+        {
+            string t = text.Trim();
+            if (t.EndsWith("%", StringComparison.Ordinal)) return (int)Math.Round(double.Parse(t.Substring(0, t.Length - 1), CultureInfo.InvariantCulture) * 2.55);
+            return (int)Math.Round(double.Parse(t, CultureInfo.InvariantCulture));
+        }
+
+        private static bool TryParseColor(string value, out Color color)
+        {
+            color = Color.Empty;
+            if (string.IsNullOrEmpty(value)) return false;
+            string t = value.Trim();
+            try
+            {
+                if (t.StartsWith("#", StringComparison.Ordinal))
+                {
+                    string h = t.Substring(1);
+                    if (h.Length == 3 || h.Length == 4)
+                    {
+                        StringBuilder expanded = new StringBuilder();
+                        for (int i = 0; i < h.Length; i++) { expanded.Append(h[i]); expanded.Append(h[i]); }
+                        h = expanded.ToString();
+                    }
+                    if (h.Length == 6)
+                    {
+                        color = Color.FromArgb(255,
+                            int.Parse(h.Substring(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                            int.Parse(h.Substring(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                            int.Parse(h.Substring(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+                        return true;
+                    }
+                    if (h.Length == 8)
+                    {
+                        color = Color.FromArgb(
+                            int.Parse(h.Substring(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                            int.Parse(h.Substring(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                            int.Parse(h.Substring(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                            int.Parse(h.Substring(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+                        return true;
+                    }
+                    return false;
+                }
+                if (t.StartsWith("rgb", StringComparison.OrdinalIgnoreCase))
+                {
+                    int left = t.IndexOf('(');
+                    int right = t.IndexOf(')');
+                    if (left < 0 || right < left) return false;
+                    string[] parts = t.Substring(left + 1, right - left - 1).Split(',');
+                    if (parts.Length < 3) return false;
+                    int r = Math.Max(0, Math.Min(255, ParseChannel(parts[0])));
+                    int g = Math.Max(0, Math.Min(255, ParseChannel(parts[1])));
+                    int b = Math.Max(0, Math.Min(255, ParseChannel(parts[2])));
+                    int a = 255;
+                    if (parts.Length >= 4) a = Math.Max(0, Math.Min(255, (int)Math.Round(double.Parse(parts[3].Trim(), CultureInfo.InvariantCulture) * 255)));
+                    color = Color.FromArgb(a, r, g, b);
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static Color Blend(Color foreground, Color background)
+        {
+            if (foreground.A >= 255) return Color.FromArgb(255, foreground.R, foreground.G, foreground.B);
+            double alpha = foreground.A / 255.0;
+            return Color.FromArgb(255,
+                (int)Math.Round(foreground.R * alpha + background.R * (1 - alpha)),
+                (int)Math.Round(foreground.G * alpha + background.G * (1 - alpha)),
+                (int)Math.Round(foreground.B * alpha + background.B * (1 - alpha)));
+        }
+
+        private void ApplyTokens(Dictionary<string, object> tokens)
+        {
+            Color parsed;
+            string raw = Bridge.GetString(tokens, "--dsw-alias-bg-overlay");
+            if (raw != null && TryParseColor(raw, out parsed) && parsed.A >= 250)
+            {
+                colorBg = Color.FromArgb(255, parsed.R, parsed.G, parsed.B);
+            }
+            raw = Bridge.GetString(tokens, "--dsw-alias-border-l1");
+            if (raw != null && TryParseColor(raw, out parsed)) colorBorder = Blend(parsed, colorBg);
+            raw = Bridge.GetString(tokens, "--dsw-alias-border-l2");
+            if (raw != null && TryParseColor(raw, out parsed)) colorBorderStrong = Blend(parsed, colorBg);
+            raw = Bridge.GetString(tokens, "--dsw-alias-brand-primary");
+            if (raw != null && TryParseColor(raw, out parsed)) colorBrand = Blend(parsed, colorBg);
+            raw = Bridge.GetString(tokens, "--dsw-alias-label-primary");
+            if (raw != null && TryParseColor(raw, out parsed)) colorText = Blend(parsed, colorBg);
+            raw = Bridge.GetString(tokens, "--dsw-alias-label-secondary");
+            if (raw != null && TryParseColor(raw, out parsed)) colorMuted = Blend(parsed, colorBg);
+            raw = Bridge.GetString(tokens, "--dsw-alias-state-error-primary");
+            if (raw != null && TryParseColor(raw, out parsed)) colorError = Blend(parsed, colorBg);
+            raw = Bridge.GetString(tokens, "--dsw-alias-state-success-primary");
+            if (raw != null && TryParseColor(raw, out parsed)) colorSuccess = Blend(parsed, colorBg);
+
+            BackColor = colorBg;
+            input.BackColor = colorBg;
+            input.ForeColor = colorText;
+            input.PlaceholderColor = colorMuted;
+            input.Invalidate();
+        }
+
+        private void Submit()
+        {
+            if (mode != Mode.Input) return;
+            string text = input.Text;
+            if (text.Trim().Length == 0) return;
+            errorMessage = null;
+            errorRetry = false;
+            errorNoSession = false;
+            mode = Mode.Sending;
+            string titleAtSend = activeTitle == null ? "" : activeTitle;
+            Relayout();
+            Invalidate();
+
+            Dictionary<string, object> parameters = new Dictionary<string, object>();
+            parameters["text"] = text;
+            bridge.Request("submit", parameters, delegate(Dictionary<string, object> response)
+            {
+                try
+                {
+                    if (!IsDisposed)
+                    {
+                        BeginInvoke(new Action(delegate { HandleSubmitResponse(response, titleAtSend); }));
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private void HandleSubmitResponse(Dictionary<string, object> response, string titleAtSend)
+        {
+            if (mode != Mode.Sending) return;
+            bool ok = false;
+            if (response != null)
+            {
+                object raw;
+                if (response.TryGetValue("ok", out raw) && raw is bool) ok = (bool)raw;
+            }
+            Dictionary<string, object> value = response == null ? null : Bridge.GetObject(response, "value");
+            Dictionary<string, object> error = response == null ? null : Bridge.GetObject(response, "error");
+            if (ok)
+            {
+                string title = titleAtSend;
+                if (value != null)
+                {
+                    string fromResponse = Bridge.GetString(value, "title");
+                    if (!string.IsNullOrEmpty(fromResponse)) title = fromResponse;
+                }
+                mode = Mode.Input;
+                input.ReadOnly = false;
+                sentTitle = title;
+                errorMessage = null;
+                errorRetry = false;
+                errorNoSession = false;
+                bool hadReply = HasReply();
+                if (!hadReply)
+                {
+                    // Local fallback; the Host normally pushed "thinking" just before this response.
+                    replyStatus = "thinking";
+                    replyText = "";
+                }
+                if (input.Text.Length > 0) input.Text = "";
+                Relayout();
+                Invalidate();
+                if (Visible) input.Focus();
+                return;
+            }
+
+            string code = error == null ? "" : Bridge.GetString(error, "code");
+            string message = error == null ? "" : Bridge.GetString(error, "message");
+            mode = Mode.Input;
+            input.ReadOnly = false;
+            if (code == "quick-awake/no-session")
+            {
+                activeSessionId = null;
+                activeTitle = null;
+                errorMessage = "会话不可用，请重新选择或新建会话。";
+                errorRetry = false;
+                errorNoSession = true;
+            }
+            else if (code == "quick-awake/empty")
+            {
+                errorMessage = null;
+            }
+            else if (code == "quick-awake/too-long")
+            {
+                errorMessage = "内容太长，请分几次发送。";
+                errorRetry = false;
+            }
+            else
+            {
+                errorMessage = string.IsNullOrEmpty(message) ? "发送失败，请重试。" : "发送失败：" + message;
+                errorRetry = true;
+            }
+            Relayout();
+            Invalidate();
+        }
+
+        private void Retry()
+        {
+            if (mode != Mode.Input) return;
+            errorMessage = null;
+            errorRetry = false;
+            errorNoSession = false;
+            Relayout();
+            Invalidate();
+            input.Focus();
+            Submit();
+        }
+
+        public void HandleSetShortcut(Dictionary<string, object> parameters, Action<Dictionary<string, object>, string, string> respond)
+        {
+            bool enable = true;
+            object raw;
+            if (parameters != null && parameters.TryGetValue("enabled", out raw) && raw is bool) enable = (bool)raw;
+            string shortcut = parameters == null ? null : Bridge.GetString(parameters, "shortcut");
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            if (!enable)
+            {
+                if (registered) { Native.UnregisterHotKey(Handle, HotkeyId); registered = false; }
+                currentShortcut = null;
+                result["registered"] = false;
+                respond(result, null, null);
+                return;
+            }
+            uint mods;
+            uint vk;
+            if (shortcut == null || !TryParseShortcut(shortcut, out mods, out vk))
+            {
+                result["registered"] = registered;
+                respond(result, "invalid-shortcut", "Invalid shortcut.");
+                return;
+            }
+            bool hadPrevious = registered;
+            string previous = currentShortcut;
+            if (registered) { Native.UnregisterHotKey(Handle, HotkeyId); registered = false; }
+            bool ok = Native.RegisterHotKey(Handle, HotkeyId, mods | ModNoRepeat, vk);
+            if (!ok)
+            {
+                int errorCode = Marshal.GetLastWin32Error();
+                bool restored = false;
+                if (hadPrevious && !string.IsNullOrEmpty(previous))
+                {
+                    uint previousMods;
+                    uint previousVk;
+                    if (TryParseShortcut(previous, out previousMods, out previousVk))
+                    {
+                        restored = Native.RegisterHotKey(Handle, HotkeyId, previousMods | ModNoRepeat, previousVk);
+                    }
+                }
+                registered = restored;
+                result["registered"] = registered;
+                result["restored"] = restored;
+                respond(result, "shortcut-conflict", "RegisterHotKey failed with Win32 error " + errorCode.ToString(CultureInfo.InvariantCulture));
+                return;
+            }
+            registered = true;
+            currentShortcut = shortcut;
+            result["registered"] = true;
+            result["shortcut"] = shortcut;
+            respond(result, null, null);
+        }
+
+        private static bool TryParseShortcut(string shortcut, out uint mods, out uint vk)
+        {
+            mods = 0;
+            vk = 0;
+            if (string.IsNullOrEmpty(shortcut)) return false;
+            string[] parts = shortcut.Split('+');
+            string main = null;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i].Trim();
+                if (part.Length == 0) continue;
+                string low = part.ToLowerInvariant();
+                if (low == "win" || low == "super") mods |= ModWin;
+                else if (low == "ctrl" || low == "control") mods |= ModControl;
+                else if (low == "alt") mods |= ModAlt;
+                else if (low == "shift") mods |= ModShift;
+                else
+                {
+                    if (main != null) return false;
+                    main = part;
+                }
+            }
+            if (main == null) return false;
+            if (main.Length == 1)
+            {
+                char c = char.ToUpperInvariant(main[0]);
+                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { vk = (uint)c; return true; }
+                return false;
+            }
+            string upper = main.ToUpperInvariant();
+            if (upper.Length >= 2 && upper[0] == 'F')
+            {
+                int number;
+                if (int.TryParse(upper.Substring(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out number) && number >= 1 && number <= 24)
+                {
+                    vk = (uint)(0x70 + number - 1);
+                    return true;
+                }
+            }
+            switch (upper)
+            {
+                case "SPACE": vk = 0x20; return true;
+                case "ENTER": vk = 0x0D; return true;
+                case "TAB": vk = 0x09; return true;
+                case "BACKSPACE": vk = 0x08; return true;
+                case "DELETE": vk = 0x2E; return true;
+                case "INSERT": vk = 0x2D; return true;
+                case "HOME": vk = 0x24; return true;
+                case "END": vk = 0x23; return true;
+                case "PAGEUP": vk = 0x21; return true;
+                case "PAGEDOWN": vk = 0x22; return true;
+                case "UP": vk = 0x26; return true;
+                case "DOWN": vk = 0x28; return true;
+                case "LEFT": vk = 0x25; return true;
+                case "RIGHT": vk = 0x27; return true;
+                case "ESC": vk = 0x1B; return true;
+            }
+            return false;
+        }
+
+        private IntPtr FindDshWindow()
+        {
+            IntPtr best = IntPtr.Zero;
+            long bestScore = 0;
+            IntPtr other = IntPtr.Zero;
+            long otherScore = 0;
+            Native.EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                StringBuilder cls = new StringBuilder(80);
+                Native.GetClassName(hWnd, cls, cls.Capacity);
+                if (cls.ToString().IndexOf("Chrome_WidgetWin", StringComparison.Ordinal) < 0) return true;
+                uint pid;
+                Native.GetWindowThreadProcessId(hWnd, out pid);
+                bool iconic = Native.IsIconic(hWnd);
+                Native.RECT rect;
+                if (!Native.GetWindowRect(hWnd, out rect)) return true;
+                long width = rect.Right - rect.Left;
+                long height = rect.Bottom - rect.Top;
+                if (!iconic && (width < 400 || height < 300)) return true;
+                long score = iconic ? 100000000L : width * height;
+                bool visible = Native.IsWindowVisible(hWnd);
+                if (!visible && !iconic) score -= 1000;
+                if (dshPid != 0 && pid == dshPid)
+                {
+                    if (score > bestScore) { bestScore = score; best = hWnd; }
+                }
+                else
+                {
+                    StringBuilder title = new StringBuilder(256);
+                    Native.GetWindowText(hWnd, title, title.Capacity);
+                    string t = title.ToString();
+                    if (t.IndexOf("DeepSeek", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf("DSH", StringComparison.Ordinal) >= 0)
+                    {
+                        if (score > otherScore) { otherScore = score; other = hWnd; }
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (best != IntPtr.Zero) return best;
+            if (other != IntPtr.Zero) return other;
+            try
+            {
+                System.Diagnostics.Process[] processes = System.Diagnostics.Process.GetProcessesByName("DeepSeek Harness");
+                for (int i = 0; i < processes.Length; i++)
+                {
+                    if (processes[i].MainWindowHandle != IntPtr.Zero) return processes[i].MainWindowHandle;
+                }
+            }
+            catch { }
+            return IntPtr.Zero;
+        }
+
+        private void OpenMain()
+        {
+            IntPtr target = FindDshWindow();
+            if (target != IntPtr.Zero)
+            {
+                if (Native.IsIconic(target)) Native.ShowWindow(target, 9);
+                else Native.ShowWindow(target, 5);
+                Native.BringWindowToTop(target);
+                Native.SetForegroundWindow(target);
+            }
+            HideQuick();
+        }
+
+        private void FormMouseMove(object sender, MouseEventArgs e)
+        {
+            if (dragging)
+            {
+                Point screen = PointToScreen(e.Location);
+                int nx = dragStartLocation.X + (screen.X - dragStartScreen.X);
+                int ny = dragStartLocation.Y + (screen.Y - dragStartScreen.Y);
+                if (nx != Left || ny != Top)
+                {
+                    Location = new Point(nx, ny);
+                    userPositioned = true;
+                    ClampToScreen();
+                }
+                return;
+            }
+            if (pickerOpen)
+            {
+                int over = PickerRowAt(e.Location);
+                if (over >= 0)
+                {
+                    int idx = pickerScroll + over;
+                    if (idx != pickerIndex) { pickerIndex = idx; Invalidate(); }
+                }
+            }
+            bool clickable = (available && !targetRect.IsEmpty && targetRect.Contains(e.Location))
+                || (!newRect.IsEmpty && newRect.Contains(e.Location) && !creatingSession)
+                || (!sendRect.IsEmpty && sendRect.Contains(e.Location) && SendButtonActive())
+                || (!closeRect.IsEmpty && closeRect.Contains(e.Location))
+                || (!retryRect.IsEmpty && retryRect.Contains(e.Location) && errorRetry)
+                || (pickerOpen && PickerRowAt(e.Location) >= 0);
+            Cursor desired = clickable ? Cursors.Hand : (pickerOpen ? Cursors.Default : Cursors.SizeAll);
+            if (Cursor != desired) Cursor = desired;
+        }
+
+        private void FormMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            if (pickerOpen)
+            {
+                int row = PickerRowAt(e.Location);
+                if (row >= 0) { ChooseSession(pickerScroll + row); return; }
+            }
+            if (available && !targetRect.IsEmpty && targetRect.Contains(e.Location)) { OpenPicker(); return; }
+            if (!newRect.IsEmpty && newRect.Contains(e.Location)) { NewSession(); return; }
+            if (!sendRect.IsEmpty && sendRect.Contains(e.Location)) { OnSendButton(); return; }
+            if (!closeRect.IsEmpty && closeRect.Contains(e.Location)) { HideQuick(); return; }
+            if (!retryRect.IsEmpty && retryRect.Contains(e.Location) && errorRetry)
+            {
+                Retry();
+                return;
+            }
+            if (pickerOpen) { ClosePicker(); return; }
+            // Any remaining Form background is a drag handle: the hint row and its
+            // six-dot grip, the reply card, error text and the window padding.
+            dragging = true;
+            dragStartScreen = PointToScreen(e.Location);
+            dragStartLocation = Location;
+            Capture = true;
+            Cursor = Cursors.SizeAll;
+        }
+
+        private void FormMouseUp(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && dragging)
+            {
+                dragging = false;
+                Capture = false;
+            }
+        }
+
+        private int KeycapWidth(Graphics g, string text)
+        {
+            Size size = TextRenderer.MeasureText(g, text, kbdFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            return size.Width + Px(8f);
+        }
+
+        private void DrawKeycap(Graphics g, string text, int left, int top, int height)
+        {
+            int width = KeycapWidth(g, text);
+            int keyHeight = Px(16f);
+            Rectangle rect = new Rectangle(left, top + (height - keyHeight) / 2, width, keyHeight);
+            using (GraphicsPath path = Rounded(rect, Px(4f)))
+            using (Pen pen = new Pen(colorBorder, 1f))
+            {
+                g.DrawPath(pen, path);
+            }
+            TextRenderer.DrawText(g, text, kbdFont, rect, colorMuted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+        }
+
+        private void DrawInputButtons(Graphics g)
+        {
+            if (sendRect.IsEmpty || closeRect.IsEmpty) return;
+            bool active = SendButtonActive();
+            int brightness = (colorBrand.R * 299 + colorBrand.G * 587 + colorBrand.B * 114) / 1000;
+            Color sendGlyph = active
+                ? (brightness > 165 ? Color.FromArgb(28, 30, 36) : Color.White)
+                : colorMuted;
+            Color sendFill = active ? colorBrand : Blend(Color.FromArgb(20, colorMuted), colorBg);
+            using (GraphicsPath path = Rounded(sendRect, Px(13.5f)))
+            {
+                using (SolidBrush fill = new SolidBrush(sendFill)) g.FillPath(fill, path);
+                if (!active)
+                {
+                    using (Pen pen = new Pen(Blend(Color.FromArgb(46, colorMuted), colorBg), 1f)) g.DrawPath(pen, path);
+                }
+            }
+            float cx = sendRect.Left + sendRect.Width / 2f;
+            float cy = sendRect.Top + sendRect.Height / 2f;
+            float arm = Px(5f);
+            using (Pen arrow = new Pen(sendGlyph, Px(1.7f)))
+            {
+                arrow.StartCap = LineCap.Round;
+                arrow.EndCap = LineCap.Round;
+                arrow.LineJoin = LineJoin.Round;
+                g.DrawLine(arrow, cx, cy + arm, cx, cy - arm);
+                g.DrawLine(arrow, cx - arm, cy - arm + Px(4.6f), cx, cy - arm);
+                g.DrawLine(arrow, cx + arm, cy - arm + Px(4.6f), cx, cy - arm);
+            }
+
+            using (GraphicsPath path = Rounded(closeRect, Px(13.5f)))
+            {
+                using (SolidBrush fill = new SolidBrush(Blend(Color.FromArgb(14, colorMuted), colorBg))) g.FillPath(fill, path);
+                using (Pen pen = new Pen(Blend(Color.FromArgb(54, colorMuted), colorBg), 1f)) g.DrawPath(pen, path);
+            }
+            float xcx = closeRect.Left + closeRect.Width / 2f;
+            float xcy = closeRect.Top + closeRect.Height / 2f;
+            float xr = Px(4.2f);
+            using (Pen cross = new Pen(colorMuted, Px(1.6f)))
+            {
+                cross.StartCap = LineCap.Round;
+                cross.EndCap = LineCap.Round;
+                g.DrawLine(cross, xcx - xr, xcy - xr, xcx + xr, xcy + xr);
+                g.DrawLine(cross, xcx - xr, xcy + xr, xcx + xr, xcy - xr);
+            }
+        }
+
+        private void DrawReplyPanel(Graphics g)
+        {
+            if (!HasReply() || replyRect.IsEmpty) return;
+            using (GraphicsPath path = Rounded(replyRect, Px(11f)))
+            {
+                using (SolidBrush fill = new SolidBrush(Blend(Color.FromArgb(16, colorText), colorBg))) g.FillPath(fill, path);
+                using (Pen pen = new Pen(colorBorder, 1f)) g.DrawPath(pen, path);
+            }
+            int padX = Px(14f);
+            int y = replyRect.Top + Px(10f);
+            int labelH = LineHeight(hintFont);
+            TextRenderer.DrawText(g, "DSH 回复", hintFont, new Rectangle(replyRect.Left + padX, y, replyRect.Width - padX * 2, labelH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            y += labelH + Px(4f);
+            int bodyH = replyRect.Bottom - Px(11f) - y;
+            Color bodyColor = replyStatus == "error" ? colorError : (replyStatus == "done" ? colorText : colorMuted);
+            TextRenderer.DrawText(g, ReplyBody(), replyFont, new Rectangle(replyRect.Left + padX, y, replyRect.Width - padX * 2, Math.Max(1, bodyH)), bodyColor, TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.TextBoxControl);
+        }
+
+        private void DrawControlsRow(Graphics g)
+        {
+            int width = ClientSize.Width;
+            int pad = Px(16f);
+            int hintTop = targetRect.Top + targetRect.Height + Px(3f);
+            int hintH = Px(18f);
+
+            // "＋ 新建会话" pill at the right of the target row (fixed width; see Relayout)
+            string newLabel = creatingSession ? "创建中…" : "＋ 新建会话";
+            Rectangle newArea = newRect;
+            bool newHover = newArea.Contains(PointToClient(Cursor.Position));
+            int newAlpha = creatingSession || !available ? 12 : (newHover ? 44 : 24);
+            using (GraphicsPath path = Rounded(newArea, Px(6f)))
+            {
+                using (SolidBrush fill = new SolidBrush(Blend(Color.FromArgb(newAlpha, colorBrand), colorBg))) g.FillPath(fill, path);
+                using (Pen pen = new Pen(Blend(Color.FromArgb(available ? 90 : 40, colorBrand), colorBg), 1f)) g.DrawPath(pen, path);
+            }
+            Color newTextColor = !available || creatingSession ? colorMuted : colorBrand;
+            TextRenderer.DrawText(g, newLabel, hintFont, newArea, newTextColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+
+            // Target chip on the left; clicking it opens the session picker.
+            // Its rectangle is computed in Relayout so the picker can align to it.
+            Rectangle chip = targetRect;
+            bool chipHover = available && chip.Contains(PointToClient(Cursor.Position));
+            if (available)
+            {
+                int chipAlpha = pickerOpen ? 40 : (chipHover ? 30 : 16);
+                using (GraphicsPath path = Rounded(chip, Px(6f)))
+                {
+                    using (SolidBrush fill = new SolidBrush(Blend(Color.FromArgb(chipAlpha, colorBrand), colorBg))) g.FillPath(fill, path);
+                    using (Pen pen = new Pen(pickerOpen ? colorBorderStrong : Blend(Color.FromArgb(60, colorBrand), colorBg), 1f)) g.DrawPath(pen, path);
+                }
+            }
+            string targetLabel;
+            if (!available) targetLabel = "快捷唤醒当前不可用";
+            else if (HasActive()) targetLabel = "发送到 · " + (string.IsNullOrEmpty(activeTitle) ? "当前会话" : activeTitle) + "  ▾";
+            else targetLabel = "选择会话  ▾";
+            TextRenderer.DrawText(g, targetLabel, hintFont, new Rectangle(chip.Left + Px(8f), chip.Top, chip.Width - Px(16f), chip.Height), available ? colorText : colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            // hint row under the target chip; the send/close buttons live beside the composer.
+            // Right side: last-turn token usage (when known) and a six-dot drag grip.
+            int gripW = Px(14f);
+            int gripLeft = width - pad - gripW;
+            DrawDragGrip(g, gripLeft, hintTop, hintH);
+            string usageLabel = usageTokens >= 0 ? ("上次对话 · " + usageTokens.ToString("N0", CultureInfo.InvariantCulture) + " tokens") : "";
+            int usageW = 0;
+            if (usageLabel != "")
+            {
+                Size usageSize = TextRenderer.MeasureText(g, usageLabel, hintFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                usageW = usageSize.Width;
+                int usageLeft = gripLeft - Px(8f) - usageW;
+                TextRenderer.DrawText(g, usageLabel, hintFont, new Rectangle(usageLeft, hintTop, usageW + Px(4f), hintH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+            string hint = "";
+            if (mode == Mode.Sending) hint = "正在发送…";
+            else if (!available) hint = "";
+            else if (HasActive()) hint = "Enter 发送 · Shift+Enter 换行";
+            else hint = "Enter 打开会话列表";
+            int hintW = Math.Max(Px(40f), width - pad * 2 - gripW - (usageW > 0 ? usageW + Px(14f) : Px(4f)));
+            TextRenderer.DrawText(g, hint, hintFont, new Rectangle(pad, hintTop, hintW, hintH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+
+        private void DrawDragGrip(Graphics g, int left, int top, int height)
+        {
+            // Six dots (2 columns x 3 rows) hint that the surrounding surface can be dragged.
+            int dot = Px(2.6f);
+            int gapX = Px(5.6f);
+            int gapY = Px(5.4f);
+            float y0 = top + (height - gapY * 2) / 2f - dot / 2f;
+            float x0 = left + Px(2f);
+            using (SolidBrush brush = new SolidBrush(Blend(Color.FromArgb(135, colorMuted), colorBg)))
+            {
+                for (int row = 0; row < 3; row++)
+                {
+                    for (int col = 0; col < 2; col++)
+                    {
+                        g.FillEllipse(brush, x0 + col * gapX, y0 + row * gapY, dot, dot);
+                    }
+                }
+            }
+        }
+
+        private void DrawErrorLine(Graphics g)
+        {
+            if (errorMessage == null) return;
+            int width = ClientSize.Width;
+            int pad = Px(16f);
+            int hintTop = input.Top + input.Height + Px(7f) + Px(24f) + Px(3f);
+            int y = hintTop + Px(18f) + Px(6f);
+            int rowH = Px(18f);
+            int right = width - pad;
+            int textRight = right;
+            retryRect = Rectangle.Empty;
+            if (errorRetry)
+            {
+                string retryText = "重试";
+                Size retrySize = TextRenderer.MeasureText(g, retryText, errorFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int retryLeft = right - retrySize.Width;
+                Rectangle area = new Rectangle(retryLeft - Px(4f), y, retrySize.Width + Px(8f), rowH);
+                retryRect = area;
+                TextRenderer.DrawText(g, retryText, errorFont, new Rectangle(retryLeft, y, retrySize.Width + 2, rowH), colorError, TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                using (Pen underline = new Pen(colorError, 1f))
+                {
+                    int lineY = y + rowH - Px(3f);
+                    g.DrawLine(underline, retryLeft, lineY, retryLeft + retrySize.Width, lineY);
+                }
+                textRight = retryLeft - Px(12f);
+            }
+            int textWidth = Math.Max(Px(40f), textRight - pad);
+            TextRenderer.DrawText(g, errorMessage, errorFont, new Rectangle(pad, y, textWidth, rowH), colorError, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+
+        private void DrawPickerPanel(Graphics g)
+        {
+            if (!pickerOpen || pickerRect.IsEmpty) return;
+            using (GraphicsPath path = Rounded(pickerRect, Px(10f)))
+            {
+                using (SolidBrush fill = new SolidBrush(Blend(Color.FromArgb(20, colorText), colorBg))) g.FillPath(fill, path);
+                using (Pen pen = new Pen(colorBorder, 1f)) g.DrawPath(pen, path);
+            }
+            int padY = Px(8f);
+            int rowH = Px(30f);
+            int rowX = pickerRect.Left + Px(6f);
+            int rowW = pickerRect.Width - Px(12f);
+            if (sessions.Count == 0)
+            {
+                string emptyText = refreshingSessions ? "正在加载会话…" : "暂无可用会话";
+                TextRenderer.DrawText(g, emptyText, hintFont, new Rectangle(pickerRect.Left + Px(14f), pickerRect.Top + padY, pickerRect.Width - Px(28f), rowH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                return;
+            }
+            int visible = Math.Min(PickerVisibleRows, sessions.Count);
+            int maxScroll = Math.Max(0, sessions.Count - PickerVisibleRows);
+            if (pickerScroll > maxScroll) pickerScroll = maxScroll;
+            if (pickerScroll < 0) pickerScroll = 0;
+            for (int r = 0; r < visible; r++)
+            {
+                int idx = pickerScroll + r;
+                if (idx >= sessions.Count) break;
+                Dictionary<string, object> row = sessions[idx];
+                string id = Bridge.GetString(row, "sessionId");
+                if (id == null) id = "";
+                string title = Bridge.GetString(row, "title");
+                if (string.IsNullOrEmpty(title)) title = "未命名会话";
+                object runningRaw;
+                bool running = row.TryGetValue("running", out runningRaw) && runningRaw is bool && (bool)runningRaw;
+                Rectangle rect = new Rectangle(rowX, pickerRect.Top + padY + r * rowH, rowW, rowH);
+                pickerRowRects.Add(rect);
+                bool highlighted = idx == pickerIndex;
+                bool isTarget = HasActive() && id == activeSessionId;
+                bool isViewing = !string.IsNullOrEmpty(viewingSessionId) && id == viewingSessionId;
+                if (highlighted || isTarget)
+                {
+                    using (GraphicsPath rowPath = Rounded(rect, Px(6f)))
+                    using (SolidBrush fill = new SolidBrush(Blend(Color.FromArgb(highlighted ? 36 : 16, colorBrand), colorBg)))
+                    {
+                        g.FillPath(fill, rowPath);
+                    }
+                }
+                int textLeft = rect.Left + Px(10f);
+                if (running)
+                {
+                    int dot = Px(6f);
+                    using (SolidBrush dotBrush = new SolidBrush(colorBrand))
+                    {
+                        g.FillEllipse(dotBrush, textLeft, rect.Top + (rect.Height - dot) / 2, dot, dot);
+                    }
+                    textLeft += dot + Px(6f);
+                }
+                string tags = "";
+                if (isTarget) tags = "已选";
+                if (isViewing) tags = tags.Length > 0 ? tags + " · 当前" : "当前";
+                int tagW = 0;
+                if (tags.Length > 0)
+                {
+                    Size tagSize = TextRenderer.MeasureText(g, tags, hintFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    tagW = tagSize.Width + Px(10f);
+                    TextRenderer.DrawText(g, tags, hintFont, new Rectangle(rect.Right - tagW - Px(4f), rect.Top, tagW, rect.Height), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                }
+                int titleW = Math.Max(Px(40f), rect.Right - textLeft - tagW - Px(6f));
+                TextRenderer.DrawText(g, title, rowFont, new Rectangle(textLeft, rect.Top, titleW, rect.Height), highlighted ? colorBrand : colorText, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            linkRect = Rectangle.Empty;
+            retryRect = Rectangle.Empty;
+            pickerRowRects.Clear();
+            if (HasReply()) DrawReplyPanel(g);
+            DrawControlsRow(g);
+            DrawErrorLine(g);
+            if (pickerOpen) DrawPickerPanel(g);
+            DrawInputButtons(g);
+            Color borderColor = input.Focused ? colorBorderStrong : colorBorder;
+            using (GraphicsPath path = Rounded(new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1), Px(16f)))
+            using (Pen pen = new Pen(borderColor, 1f))
+            {
+                g.DrawPath(pen, path);
+            }
+        }
+    }
+
+    /// <summary>A borderless multiline edit that draws its cue text itself (EM_SETCUEBANNER is single-line only).</summary>
+    internal sealed class PlaceholderTextBox : TextBox
+    {
+        public string Placeholder = "";
+        public Color PlaceholderColor = Color.Gray;
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == 0x000F && TextLength == 0 && Placeholder.Length > 0 && ClientSize.Width > 4 && ClientSize.Height > 4)
+            {
+                try
+                {
+                    using (Graphics g = Graphics.FromHwnd(Handle))
+                    {
+                        TextRenderer.DrawText(
+                            g,
+                            Placeholder,
+                            Font,
+                            new Rectangle(1, 0, ClientSize.Width - 2, ClientSize.Height),
+                            PlaceholderColor,
+                            TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPadding);
+                    }
+                }
+                catch { }
+            }
+        }
+    }
+}

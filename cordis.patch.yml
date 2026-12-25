@@ -1,0 +1,6 @@
+- insert:
+    - id: quick-awake
+      name: dsh-quick-awake
+      config:
+        enabled: true
+        shortcut: Win+Shift+Z
