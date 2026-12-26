@@ -3,8 +3,9 @@ Add-Type -AssemblyName System.Windows.Forms
 $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path "$PSScriptRoot/../bin/QuickAwakeHelper.exe"))
 $bridge = [Activator]::CreateInstance($assembly.GetType('QuickAwakeHelper.Bridge'), @('127.0.0.1',[int]1,'test'))
 $type = $assembly.GetType('QuickAwakeHelper.QuickForm')
-$testDir = Join-Path ([IO.Path]::GetTempPath()) ('quick-awake-' + [Guid]::NewGuid().ToString('N'))
-$form = [Activator]::CreateInstance($type, @($bridge, [uint32]0, $testDir))
+$testDir = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'quick-awake-' + [Guid]::NewGuid().ToString('N'))
+$ctor = $type.GetConstructor([type[]]@($bridge.GetType(), [uint32], [string]))
+$form = $ctor.Invoke([object[]]@($bridge, [uint32]0, $testDir.ToString()))
 $flags = [Reflection.BindingFlags]'Instance,NonPublic'
 function Read-FieldValue([string]$name) { return ,$type.GetField($name,$flags).GetValue($form) }
 function Invoke-FormMethod([string]$name, [object[]]$values) { $type.GetMethod($name,$flags).Invoke($form,$values) }
@@ -64,7 +65,7 @@ try {
         $bytes = [IO.File]::ReadAllBytes($item.FullName)
         if ([Text.Encoding]::UTF8.GetString($bytes).Contains('draft')) { throw 'Plaintext draft' }
     }
-    $restored = [Activator]::CreateInstance($type, @($bridge, [uint32]0, $testDir))
+    $restored = $ctor.Invoke([object[]]@($bridge, [uint32]0, $testDir.ToString()))
     try {
         $restored.ApplyState($state)
         if ($type.GetField('input',$flags).GetValue($restored).Text -ne 'draft for B') { throw 'Restart did not restore B' }
