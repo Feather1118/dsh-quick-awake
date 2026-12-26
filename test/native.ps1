@@ -3,6 +3,19 @@ Add-Type -AssemblyName System.Windows.Forms
 $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path "$PSScriptRoot/../bin/QuickAwakeHelper.exe"))
 $bridge = [Activator]::CreateInstance($assembly.GetType('QuickAwakeHelper.Bridge'), @('127.0.0.1',[int]1,'test'))
 $type = $assembly.GetType('QuickAwakeHelper.QuickForm')
+# The real window parses saved shortcut/theme preferences on startup. Exercise
+# those parsers explicitly: a committed EXE built against a newer runtime used to
+# bind String.Split(char) to the .NET Core-only Split(char, StringSplitOptions)
+# overload, which crashed only at real startup and escaped this smoke test.
+$staticFlags = [Reflection.BindingFlags]'Static,NonPublic'
+$parseShortcut = $type.GetMethod('TryParseShortcut', $staticFlags)
+$shortcutArgs = [object[]]@('Win+Shift+Z', [uint32]0, [uint32]0)
+if ($null -eq $parseShortcut -or -not $parseShortcut.Invoke($null, $shortcutArgs) -or [uint32]$shortcutArgs[1] -eq 0 -or [uint32]$shortcutArgs[2] -eq 0) { throw 'Shortcut preference parsing failed' }
+$parseColor = $type.GetMethod('TryParseColor', $staticFlags)
+$colorArgs = [object[]]@('rgb(12, 34, 56, 0.5)', [Drawing.Color]::Empty)
+if ($null -eq $parseColor -or -not $parseColor.Invoke($null, $colorArgs)) { throw 'Color preference parsing failed' }
+$parsedColor = [Drawing.Color]$colorArgs[1]
+if ($parsedColor.R -ne 12 -or $parsedColor.G -ne 34 -or $parsedColor.B -ne 56 -or $parsedColor.A -ne 128) { throw 'Color preference values wrong' }
 $testDir = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'quick-awake-' + [Guid]::NewGuid().ToString('N'))
 $ctor = $type.GetConstructor([type[]]@($bridge.GetType(), [uint32], [string]))
 $form = $ctor.Invoke([object[]]@($bridge, [uint32]0, $testDir.ToString()))

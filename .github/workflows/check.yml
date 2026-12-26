@@ -15,5 +15,9 @@ jobs:
       - run: npm run test:unit
       - run: npm run build:client
       - run: git diff --exit-code -- lib/client.js
-      - run: npm run build:helper
-      - run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File test/native.ps1
+      - name: Smoke-test committed native helper
+        run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File test/native.ps1
+      - name: Build native helper from source
+        run: npm run build:helper
+      - name: Smoke-test rebuilt native helper
+        run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File test/native.ps1
