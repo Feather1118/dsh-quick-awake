@@ -1,6 +1,6 @@
 {
   "name": "dsh-quick-awake",
-  "version": "0.5.0",
+  "version": "0.5.2",
   "description": "Quick Awake (DSH plugin): a resident floating quick-input window — pick or create sessions, read short replies, drag it with the mouse and see the last conversation's token usage.",
   "private": true,
   "type": "module",

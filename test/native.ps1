@@ -17,6 +17,22 @@ try {
     $state['sessions'] = @($state['active'])
     $form.ApplyState($state)
     $baseHeight = $form.Height
+    $state['usage'] = New-Map
+    $state['active']['title'] = 'DSH ' + ('long session title ' * 10)
+    foreach ($total in @(708019, [long]::MaxValue)) {
+        $state['usage']['tokens'] = $total
+        $form.ApplyState($state)
+        $sample = [Drawing.Bitmap]::new($form.Width,$form.Height)
+        try { $form.DrawToBitmap($sample,$form.ClientRectangle) } finally { $sample.Dispose() }
+        $target = Read-FieldValue 'targetRect'
+        $new = Read-FieldValue 'newRect'
+        $mode = Read-FieldValue 'modeRect'
+        $keys = Read-FieldValue 'shortcutsRect'
+        $usage = Read-FieldValue 'usageRect'
+        if ($target.Right -ge $new.Left -or $new.Right -ge $mode.Left -or $mode.Right -gt $form.Width) { throw 'Control row overflow' }
+        if ($keys.Right -ge $usage.Left -or $usage.Right -gt $form.Width -or $keys.Top -le $target.Bottom) { throw 'Footer collision' }
+        if ($total -eq 708019 -and $keys.Width -lt ($form.Width * 0.32)) { throw 'Missing shortcut group' }
+    }
     $reply = New-Map
     $reply['sessionId'] = 'A'
     $reply['status'] = 'done'
@@ -40,5 +56,52 @@ try {
     if (Read-FieldValue 'replyStatus') { throw 'Stale reply' }
     (Read-FieldValue 'search').Text = 'no matches'
     if ((Read-FieldValue 'sessions').Count -ne 0) { throw 'Search did not filter' }
-    Write-Output 'Native form checks passed'
+    # Exercise both sides, including negative coordinates on a secondary desktop.
+    function Set-FieldValue([string]$name, $value) { $type.GetField($name,$flags).SetValue($form,$value) }
+    $area = [Drawing.Rectangle]::new(-1920, 40, 1920, 1040)
+    Set-FieldValue 'dockEnabled' $true
+    $radius = Invoke-FormMethod 'Px' @([single]28)
+    foreach ($side in @(-1,1)) {
+        $x = if ($side -lt 0) { $area.Left + $radius } else { $area.Right - 460 - $radius }
+        $rect = [Drawing.Rectangle]::new($x,100,460,105)
+        if ((Invoke-FormMethod 'NearestEdge' @($rect,$area)) -ne $side) { throw 'Snap boundary missed' }
+        $rect.Offset(-$side,0)
+        if ((Invoke-FormMethod 'NearestEdge' @($rect,$area)) -ne 0) { throw 'Threshold too wide' }
+        Set-FieldValue 'dockSide' $side
+        Set-FieldValue 'openFraction' ([double]0.5)
+        $clip = Invoke-FormMethod 'DockClip' @()
+        if ($clip.Width -ge $form.Width -or ($side -eq 1 -and $clip.Right -ne $form.Width) -or
+            ($side -eq -1 -and $clip.Left -ne 0)) { throw 'Animation lost its anchor' }
+    }
+    Set-FieldValue 'dockEnabled' $false
+    if ((Invoke-FormMethod 'NearestEdge' @([Drawing.Rectangle]::new(-1920,50,460,105),$area)) -ne 0) { throw 'Disabled docking triggered' }
+    Set-FieldValue 'dockEnabled' $true
+    $tab = Read-FieldValue 'tab'
+    $tab.Opacity = 0
+    $form.Opacity = 0
+    Set-FieldValue 'available' $false
+    Set-FieldValue 'showingQuietly' $true
+    $form.Show()
+    foreach ($side in @(-1,1)) {
+        Set-FieldValue 'dockSide' $side
+        $screen = [Windows.Forms.Screen]::FromControl($form).WorkingArea
+        Invoke-FormMethod 'AlignDock' @($screen)
+        Invoke-FormMethod 'Fold' @()
+        Set-FieldValue 'transitionStart' ([long]-300)
+        Invoke-FormMethod 'TickDock' @()
+        if (!$tab.Visible -or $form.Visible -or !$screen.Contains($tab.Bounds)) { throw 'Tab visibility or work area' }
+        if (($side -lt 0 -and $tab.Left -ne $screen.Left) -or ($side -gt 0 -and $tab.Right -ne $screen.Right)) { throw 'Tab alignment' }
+        $icon = [Drawing.Bitmap]::new($tab.Width, $tab.Height)
+        $tab.DrawToBitmap($icon,$tab.ClientRectangle)
+        if ($icon.GetPixel([int]($tab.Width / 2),8).A -eq 0) { throw 'Empty tab' }
+        $icon.Dispose()
+        Invoke-FormMethod 'Reveal' @($false)
+        Set-FieldValue 'transitionStart' ([long]-300)
+        Invoke-FormMethod 'TickDock' @()
+        if (!$form.Visible -or $tab.Visible -or (Read-FieldValue 'openFraction') -ne 1) { throw 'Reveal failed' }
+        if (!(Read-FieldValue 'png') -or (Read-FieldValue 'input').Text -ne 'draft') { throw 'Draft lost after docking' }
+    }
+    Invoke-FormMethod 'Undock' @()
+    if ((Read-FieldValue 'edgeTimer').Enabled -or (Read-FieldValue 'dockSide') -ne 0) { throw 'Undock failed' }
+    Write-Output 'Native form and edge dock checks passed'
 } finally { $form.Dispose() }

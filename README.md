@@ -1,13 +1,25 @@
-# Quick Awake · dsh-quick-awake 0.5.0
+# Quick Awake · dsh-quick-awake 0.5.2
 
 [中文使用指南](README.zh.md)
 
 A floating input window for DSH Desktop on Windows. Exit DSH before replacing the plugin. Install the directory containing package.json and restart DSH to load the matching Host, browser bundle and native helper.
 
+## Layout in 0.5.2
+
+![Light window](docs/assets/v052-light.png)
+
+Choose a session, create one or cycle answer modes on the row below the input. The footer reserves room for usage and hides secondary shortcuts as a whole when space is tight.
+
+## Side docking in 0.5.1
+
+Drag the footer within 28 logical pixels of either side of the monitor work area. Release on the highlighted edge to fold into a small arrow tab. Hover for a preview, or click the tab or use the hotkey to type. An unfocused preview retracts half a second after the pointer leaves. A focused window retracts when it loses focus. The dot turns mint when a reply completes.
+
+Drag the expanded window away from the edge to undock. Right-click the footer to disable docking or reset the position. With position memory enabled, the tab returns on restart. Esc and × hide both the window and tab until the next hotkey press.
+
 ## Using 0.5
 
 - Press Win+Shift+Z to focus the window. Right-click the footer for position memory, reset, mouse monitor, hide on blur and hotkey toggling.
-- Click the footer mode to cycle through brief, normal and detailed replies. Ctrl+Enter sends verbatim once. Shift+Enter inserts a newline. Slash commands remain unchanged.
+- Click the mode to the right of the new session button to cycle through brief, normal and detailed replies. Ctrl+Enter sends verbatim once. Shift+Enter inserts a newline. Slash commands remain unchanged.
 - Click the target to search recent titles. Switching targets cancels the previous reply monitor and preserves the draft, including images. Verify the target before sending. If delivery is uncertain, check DSH before retrying.
 - Text previews refresh at most once every 80 ms. Busy sessions skip preview and show the latest reply after the queue drains. Copy or expand up to 64,000 characters. Open brings DSH forward and requests navigation on the next page heartbeat, typically within three seconds.
 - Paste an image-only clipboard or drop one PNG/JPEG. The encoded PNG must fit 2 MiB. Click the image indicator to remove it. Image support depends on the model. Dropping TXT, MD, JSON or CSV inserts text into the draft for review.

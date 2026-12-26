@@ -9,6 +9,6 @@ $source = Join-Path $root 'native\QuickAwakeHelper.cs'
 $output = Join-Path $bin 'QuickAwakeHelper.exe'
 & $csc /nologo /target:winexe /optimize+ /out:$output `
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll `
-  $source
+  $source (Join-Path $root 'native\EdgeDock.cs')
 if ($LASTEXITCODE -ne 0) { throw "csc failed with exit code $LASTEXITCODE" }
 Get-Item -LiteralPath $output | Select-Object FullName, Length, LastWriteTime

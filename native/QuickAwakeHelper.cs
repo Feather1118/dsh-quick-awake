@@ -337,7 +337,7 @@ namespace QuickAwakeHelper
         }
     }
 
-    internal sealed class QuickForm : Form
+    internal sealed partial class QuickForm : Form
     {
         private enum Mode { Input, Sending, Sent }
 
@@ -374,7 +374,7 @@ namespace QuickAwakeHelper
         private Rectangle linkRect = Rectangle.Empty;
         private Rectangle retryRect = Rectangle.Empty;
         private string png;
-        private Rectangle imageRect;
+        private Rectangle imageRect, footerRect, usageRect, shortcutsRect;
         private readonly PlaceholderTextBox search = new PlaceholderTextBox();
         private readonly List<Dictionary<string, object>> allSessions = new List<Dictionary<string, object>>();
         private string answerMode = "brief", lastMode, lastSession;
@@ -388,7 +388,7 @@ namespace QuickAwakeHelper
         private Rectangle sendRect = Rectangle.Empty;
         private Rectangle closeRect = Rectangle.Empty;
         private long usageTokens = -1;
-        private bool dragging = false;
+        private bool dragging = false, movedDuringDrag;
         private Point dragStartScreen = Point.Empty;
         private Point dragStartLocation = Point.Empty;
         private bool userPositioned = false;
@@ -402,7 +402,8 @@ namespace QuickAwakeHelper
                 Directory.CreateDirectory(Path.GetDirectoryName(preferences));
                 File.WriteAllLines(preferences, new string[] {
                     remember.ToString(), followMouse.ToString(), autoHide.ToString(), toggleKey.ToString(),
-                    (remember && userPositioned).ToString(), Left.ToString(), Top.ToString(), answerMode
+                    (remember && userPositioned).ToString(), Left.ToString(), Top.ToString(), answerMode,
+                    dockEnabled.ToString(), (remember ? dockSide : 0).ToString()
                 });
             }
             catch (IOException) { }
@@ -414,7 +415,7 @@ namespace QuickAwakeHelper
             try
             {
                 string[] settings = File.ReadAllLines(preferences);
-                if (settings.Length == 8)
+                if (settings.Length >= 8)
                 {
                     remember = settings[0] == "True";
                     followMouse = settings[1] == "True";
@@ -426,6 +427,12 @@ namespace QuickAwakeHelper
                         Location = new Point(x, y);
                         userPositioned = true;
                     }
+                    if (settings.Length >= 10)
+                    {
+                        dockEnabled = settings[8] != "False";
+                        if (dockEnabled && userPositioned)
+                            dockSide = settings[9] == "-1" ? -1 : settings[9] == "1" ? 1 : 0;
+                    }
                     if (settings[7] == "normal" || settings[7] == "detail") answerMode = settings[7];
                 }
             }
@@ -436,9 +443,14 @@ namespace QuickAwakeHelper
             menu.Items.Add(new ToolStripMenuItem("在鼠标所在屏幕唤醒", null, delegate { followMouse = !followMouse; SaveWindow(); }) { Checked = followMouse, CheckOnClick = true });
             menu.Items.Add(new ToolStripMenuItem("失焦时隐藏", null, delegate { autoHide = !autoHide; SaveWindow(); }) { Checked = autoHide, CheckOnClick = true });
             menu.Items.Add(new ToolStripMenuItem("再次按快捷键隐藏", null, delegate { toggleKey = !toggleKey; SaveWindow(); }) { Checked = toggleKey, CheckOnClick = true });
-            menu.Items.Add("重置位置", null, delegate { userPositioned = false; ShowQuick(); SaveWindow(); });
+            menu.Items.Add("重置位置", null, delegate { Undock(); userPositioned = false; ShowQuick(); SaveWindow(); });
             ContextMenuStrip = menu;
-            Deactivate += delegate { if (autoHide && !menu.Visible) HideQuick(); };
+            SetupDock(menu);
+            Deactivate += delegate {
+                if (menu.Visible || !Visible || tab.Visible || dragging) return;
+                if (dockSide != 0) Fold();
+                else if (autoHide) HideQuick();
+            };
         }
         private readonly List<Rectangle> pickerRowRects = new List<Rectangle>();
         private readonly List<Dictionary<string, object>> sessions = new List<Dictionary<string, object>>();
@@ -467,7 +479,7 @@ namespace QuickAwakeHelper
         {
             this.bridge = bridge;
             this.dshPid = dshPid;
-            bodyFont = MakeFont(12f, FontStyle.Regular);
+            bodyFont = MakeFont(11.5f, FontStyle.Regular);
             hintFont = MakeFont(9f, FontStyle.Regular);
             kbdFont = MakeFont(8f, FontStyle.Regular);
             sentFont = MakeFont(9.75f, FontStyle.Regular);
@@ -536,7 +548,13 @@ namespace QuickAwakeHelper
             MouseMove += FormMouseMove;
             MouseDown += FormMouseDown;
             MouseUp += FormMouseUp;
-            MouseCaptureChanged += delegate { dragging = false; };
+            MouseCaptureChanged += delegate {
+                if (!dragging) return;
+                dragging = false;
+                candidateSide = 0;
+                if (Location != dragStartLocation) Undock();
+                Invalidate();
+            };
             MouseWheel += PickerMouseWheel;
             KeyDown += FormKeyDown;
             Resize += delegate { ApplyRegion(); };
@@ -606,7 +624,9 @@ namespace QuickAwakeHelper
                 using (GraphicsPath path = Rounded(new Rectangle(0, 0, Width, Height), Px(16f)))
                 {
                     Region old = Region;
-                    Region = new Region(path);
+                    Region next = new Region(path);
+                    if (dockSide != 0 && openFraction < 1) next.Intersect(DockClip());
+                    Region = next;
                     if (old != null) old.Dispose();
                 }
             }
@@ -645,7 +665,7 @@ namespace QuickAwakeHelper
             int width = Px(460f);
             int pad = Px(16f);
             int top = Px(14f);
-            int bottom = Px(10f);
+            int bottom = Px(11f);
             int buttonSize = Px(27f);
             int buttonGap = Px(6f);
             int buttonInputGap = Px(8f);
@@ -704,19 +724,23 @@ namespace QuickAwakeHelper
             int inputHeight = Math.Max(line, shownInput * line) + Px(2f);
             input.Height = inputHeight;
 
-            int btnTop = input.Top + Math.Max(0, inputHeight - buttonSize);
+            int composerH = Math.Max(inputHeight, buttonSize);
+            input.Top += (composerH - inputHeight) / 2;
+            int btnTop = baseTop + top + composerH - buttonSize;
             sendRect = new Rectangle(width - pad - buttonSize * 2 - buttonGap, btnTop, buttonSize, buttonSize);
             closeRect = new Rectangle(width - pad - buttonSize, btnTop, buttonSize, buttonSize);
 
-            int targetTop = input.Top + inputHeight + Px(7f);
-            int targetH = Px(24f);
-            int newW = Px(96f);
-            int newH = Px(22f);
-            newRect = new Rectangle(width - pad - newW, targetTop + (targetH - newH) / 2, newW, newH);
-            targetRect = new Rectangle(pad, targetTop, Math.Max(Px(80f), newRect.Left - Px(8f) - pad), targetH);
-            int hintTop = targetTop + targetH + Px(3f);
-            int hintH = Px(18f);
-            int cursorY = hintTop + hintH;
+            int targetTop = baseTop + top + composerH + Px(12f);
+            int targetH = Math.Max(Px(30f), LineHeight(rowFont) + Px(8f));
+            int gap = Px(8f);
+            modeRect = new Rectangle(width - pad - Px(70f), targetTop, Px(70f), targetH);
+            newRect = new Rectangle(modeRect.Left - gap - Px(72f), targetTop, Px(72f), targetH);
+            targetRect = new Rectangle(pad, targetTop, newRect.Left - gap - pad, targetH);
+            footerRect = new Rectangle(pad, targetRect.Bottom + Px(10f), width - pad * 2,
+                Math.Max(Px(20f), LineHeight(hintFont) + Px(2f)));
+            imageRect = png == null ? Rectangle.Empty :
+                new Rectangle(pad, footerRect.Top, Px(64f), footerRect.Height);
+            int cursorY = footerRect.Bottom;
             if (errorMessage != null) cursorY += Px(6f) + Px(18f);
 
             if (pickerOpen)
@@ -724,7 +748,7 @@ namespace QuickAwakeHelper
                 int rowH = Px(30f);
                 int visible = Math.Min(PickerVisibleRows, Math.Max(1, sessions.Count));
                 int listH = Px(8f) + visible * rowH + Px(8f);
-                pickerRect = new Rectangle(targetRect.Left, cursorY + Px(6f), targetRect.Width, listH);
+                pickerRect = new Rectangle(targetRect.Left, cursorY + Px(8f), footerRect.Width, listH);
                 cursorY = pickerRect.Bottom;
             }
             else
@@ -743,7 +767,12 @@ namespace QuickAwakeHelper
             search.ForeColor = colorText;
             search.PlaceholderColor = colorMuted;
             search.Visible = pickerOpen;
-            if (Visible) ClampToScreen();
+            if (Visible && !dragging) ClampToScreen();
+            if (tab.Visible && tab.Waiting != (replyStatus == "done"))
+            {
+                tab.Waiting = replyStatus == "done";
+                tab.Invalidate();
+            }
         }
 
         private void ClampToScreen()
@@ -1100,20 +1129,31 @@ namespace QuickAwakeHelper
         {
             if (m.Msg == 0x0312 && m.WParam.ToInt32() == HotkeyId)
             {
-                if (toggleKey && Visible) HideQuick(); else ShowQuick();
+                if (tab.Visible && (!followMouse || Screen.FromControl(tab).DeviceName == Screen.FromPoint(Cursor.Position).DeviceName))
+                    Reveal(true);
+                else if (toggleKey && Visible && !previewOnly && transition == 0) HideQuick();
+                else ShowQuick();
                 return;
             }
             base.WndProc(ref m);
+            if ((m.Msg == 0x007E || m.Msg == 0x001A) && dockSide != 0 && !IsDisposed && !dragging)
+            {
+                AlignDock(Screen.FromControl(this).WorkingArea);
+                if (tab.Visible) SetTabBounds();
+            }
         }
 
         /// <summary>Shows the resident window at startup without stealing focus from DSH.</summary>
         public void ShowInitial()
         {
-            if (!IsDisposed) ShowQuick(false);
+            if (IsDisposed) return;
+            if (dockSide != 0) { AlignDock(Screen.FromControl(this).WorkingArea); FinishFold(); }
+            else ShowQuick(false);
         }
 
         private void ShowQuick(bool activate = true)
         {
+            StopDockMotion();
             sentTimer.Stop();
             if (mode == Mode.Sent) mode = Mode.Input;
             if (mode == Mode.Input)
@@ -1128,7 +1168,11 @@ namespace QuickAwakeHelper
 
             // Resident at the top edge of the primary screen until the user drags it;
             // a dragged location is kept for the rest of this run, across hide/show.
-            if (userPositioned && (!followMouse || Screen.FromControl(this).DeviceName == Screen.FromPoint(Cursor.Position).DeviceName))
+            if (dockSide != 0)
+            {
+                AlignDock((followMouse ? Screen.FromPoint(Cursor.Position) : Screen.FromControl(this)).WorkingArea);
+            }
+            else if (userPositioned && (!followMouse || Screen.FromControl(this).DeviceName == Screen.FromPoint(Cursor.Position).DeviceName))
             {
                 ClampToScreen();
             }
@@ -1156,6 +1200,7 @@ namespace QuickAwakeHelper
 
         private void HideQuick()
         {
+            StopDockMotion();
             sentTimer.Stop();
             if (mode == Mode.Sent) mode = Mode.Input;
             pickerOpen = false;
@@ -1667,9 +1712,14 @@ namespace QuickAwakeHelper
                 int ny = dragStartLocation.Y + (screen.Y - dragStartScreen.Y);
                 if (nx != Left || ny != Top)
                 {
+                    movedDuringDrag = true;
+                    Rectangle area = Screen.FromPoint(screen).WorkingArea;
+                    nx = Math.Max(area.Left, Math.Min(nx, area.Right - Width));
+                    ny = Math.Max(area.Top, Math.Min(ny, area.Bottom - Height));
                     Location = new Point(nx, ny);
                     userPositioned = true;
-                    ClampToScreen();
+                    int side = NearestEdge(Bounds, area);
+                    if (side != candidateSide) { candidateSide = side; Invalidate(); }
                 }
                 return;
             }
@@ -1746,6 +1796,8 @@ namespace QuickAwakeHelper
             if (pickerOpen) { ClosePicker(); return; }
             // Any remaining Form background is a drag handle: the hint row and its
             // six-dot grip, the reply card, error text and the window padding.
+            if (transition != 0) StopDockMotion();
+            movedDuringDrag = false;
             dragging = true;
             dragStartScreen = PointToScreen(e.Location);
             dragStartLocation = Location;
@@ -1760,11 +1812,16 @@ namespace QuickAwakeHelper
                 dragging = false;
                 Capture = false;
                 Rectangle area = Screen.FromControl(this).WorkingArea;
-                if (Math.Abs(Left - area.Left) < Px(12f)) Left = area.Left;
-                if (Math.Abs(Right - area.Right) < Px(12f)) Left = area.Right - Width;
+                candidateSide = 0;
+                Invalidate();
+                if (!movedDuringDrag) return;
+                dockSide = NearestEdge(Bounds, area);
+                if (dockSide != 0) AlignDock(area);
+                else Undock();
                 if (Math.Abs(Top - area.Top) < Px(12f)) Top = area.Top;
                 if (Math.Abs(Bottom - area.Bottom) < Px(12f)) Top = area.Bottom - Height;
                 SaveWindow();
+                if (dockSide != 0) Fold();
             }
         }
 
@@ -1777,14 +1834,14 @@ namespace QuickAwakeHelper
         private void DrawKeycap(Graphics g, string text, int left, int top, int height)
         {
             int width = KeycapWidth(g, text);
-            int keyHeight = Px(16f);
+            int keyHeight = Math.Max(Px(18f), LineHeight(kbdFont) + Px(2f));
             Rectangle rect = new Rectangle(left, top + (height - keyHeight) / 2, width, keyHeight);
             using (GraphicsPath path = Rounded(rect, Px(4f)))
             using (Pen pen = new Pen(colorBorder, 1f))
             {
                 g.DrawPath(pen, path);
             }
-            TextRenderer.DrawText(g, text, kbdFont, rect, colorMuted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, text, kbdFont, rect, colorMuted, TextFormatFlags.SingleLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
         }
 
         private void DrawInputButtons(Graphics g)
@@ -1860,71 +1917,128 @@ namespace QuickAwakeHelper
             TextRenderer.DrawText(g, ReplyBody(), replyFont, new Rectangle(replyRect.Left + padX, y, replyRect.Width - padX * 2, Math.Max(1, bodyH)), bodyColor, TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.TextBoxControl);
         }
 
+        private const TextFormatFlags RowFlags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding |
+            TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+
+        private int LabelWidth(Graphics g, string text)
+        {
+            return TextRenderer.MeasureText(g, text, hintFont, new Size(int.MaxValue, int.MaxValue), RowFlags).Width;
+        }
+
+        private void PaintChip(Graphics g, Rectangle box, bool accent, bool selected)
+        {
+            bool hover = box.Contains(PointToClient(Cursor.Position));
+            Color ink = accent || selected ? colorBrand : colorText;
+            int alpha = (accent ? 24 : 10) + (hover || selected ? 14 : 0);
+            using (var path = Rounded(box, Px(8f)))
+            using (var fill = new SolidBrush(Blend(Color.FromArgb(alpha, ink), colorBg)))
+            using (var border = new Pen(selected ? colorBrand : Blend(Color.FromArgb(accent ? 48 : 23, ink), colorBg)))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+        }
+
         private void DrawControlsRow(Graphics g)
         {
-            int width = ClientSize.Width;
-            int pad = Px(16f);
-            int hintTop = targetRect.Top + targetRect.Height + Px(3f);
-            int hintH = Px(18f);
-
-            // "＋ 新建会话" pill at the right of the target row (fixed width; see Relayout)
-            string newLabel = creatingSession ? "创建中…" : "＋ 新建会话";
-            Rectangle newArea = newRect;
-            bool newHover = newArea.Contains(PointToClient(Cursor.Position));
-            int newAlpha = creatingSession || !available ? 12 : (newHover ? 44 : 24);
-            using (GraphicsPath path = Rounded(newArea, Px(6f)))
+            PaintChip(g, targetRect, false, pickerOpen);
+            PaintChip(g, newRect, false, false);
+            PaintChip(g, modeRect, true, false);
+            int cy = targetRect.Top + targetRect.Height / 2;
+            int x = targetRect.Left + Px(11f);
+            // Reserve separate space for the chat icon and chevron even with a very long title.
+            using (var pen = new Pen(colorMuted, Math.Max(1f, S * 1.3f)))
             {
-                using (SolidBrush fill = new SolidBrush(Blend(Color.FromArgb(newAlpha, colorBrand), colorBg))) g.FillPath(fill, path);
-                using (Pen pen = new Pen(Blend(Color.FromArgb(available ? 90 : 40, colorBrand), colorBg), 1f)) g.DrawPath(pen, path);
+                pen.StartCap = pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                using (var bubble = Rounded(new Rectangle(x, cy - Px(6f), Px(14f), Px(10f)), Px(3f)))
+                    g.DrawPath(pen, bubble);
+                g.DrawLine(pen, x + Px(6f), cy + Px(4f), x + Px(3f), cy + Px(7f));
+                int right = targetRect.Right - Px(15f);
+                int dy = pickerOpen ? -Px(2f) : Px(2f);
+                g.DrawLines(pen, new Point[] { new Point(right - Px(4f), cy - dy), new Point(right, cy + dy), new Point(right + Px(4f), cy - dy) });
             }
-            Color newTextColor = !available || creatingSession ? colorMuted : colorBrand;
-            TextRenderer.DrawText(g, newLabel, hintFont, newArea, newTextColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-
-            // Target chip on the left; clicking it opens the session picker.
-            // Its rectangle is computed in Relayout so the picker can align to it.
-            Rectangle chip = targetRect;
-            bool chipHover = available && chip.Contains(PointToClient(Cursor.Position));
-            if (available)
+            string title = !available ? "当前不可用" : !HasActive() ? "选择会话" :
+                string.IsNullOrEmpty(activeTitle) ? "当前会话" : activeTitle;
+            Rectangle titleArea = new Rectangle(targetRect.Left + Px(33f), targetRect.Top,
+                targetRect.Width - Px(62f), targetRect.Height);
+            TextRenderer.DrawText(g, title, rowFont, titleArea, available ? colorText : colorMuted, RowFlags | TextFormatFlags.EndEllipsis);
+            Color action = available && !creatingSession ? colorText : colorMuted;
+            if (creatingSession)
+                TextRenderer.DrawText(g, "创建中", hintFont, newRect, action, RowFlags | TextFormatFlags.HorizontalCenter);
+            else
             {
-                int chipAlpha = pickerOpen ? 40 : (chipHover ? 30 : 16);
-                using (GraphicsPath path = Rounded(chip, Px(6f)))
+                int plus = newRect.Left + Px(18f);
+                using (var pen = new Pen(action, 1.4f * S))
                 {
-                    using (SolidBrush fill = new SolidBrush(Blend(Color.FromArgb(chipAlpha, colorBrand), colorBg))) g.FillPath(fill, path);
-                    using (Pen pen = new Pen(pickerOpen ? colorBorderStrong : Blend(Color.FromArgb(60, colorBrand), colorBg), 1f)) g.DrawPath(pen, path);
+                    pen.StartCap = pen.EndCap = LineCap.Round;
+                    g.DrawLine(pen, plus - Px(5f), cy, plus + Px(5f), cy);
+                    g.DrawLine(pen, plus, cy - Px(5f), plus, cy + Px(5f));
                 }
+                TextRenderer.DrawText(g, "新建", rowFont, new Rectangle(newRect.Left + Px(31f), newRect.Top, newRect.Width - Px(32f), newRect.Height), action, RowFlags);
             }
-            string targetLabel;
-            if (!available) targetLabel = "快捷唤醒当前不可用";
-            else if (HasActive()) targetLabel = "发送到 · " + (string.IsNullOrEmpty(activeTitle) ? "当前会话" : activeTitle) + "  ▾";
-            else targetLabel = "选择会话  ▾";
-            TextRenderer.DrawText(g, targetLabel, hintFont, new Rectangle(chip.Left + Px(8f), chip.Top, chip.Width - Px(16f), chip.Height), available ? colorText : colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-
-            // hint row under the target chip; the send/close buttons live beside the composer.
-            // Right side: last-turn token usage (when known) and a six-dot drag grip.
-            int gripW = Px(14f);
-            int gripLeft = width - pad - gripW;
-            DrawDragGrip(g, gripLeft, hintTop, hintH);
-            string usageLabel = usageTokens >= 0 ? ("上次对话 · " + usageTokens.ToString("N0", CultureInfo.InvariantCulture) + " tokens") : "";
-            int usageW = 0;
-            if (usageLabel != "")
-            {
-                Size usageSize = TextRenderer.MeasureText(g, usageLabel, hintFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                usageW = usageSize.Width;
-                int usageLeft = gripLeft - Px(8f) - usageW;
-                TextRenderer.DrawText(g, usageLabel, hintFont, new Rectangle(usageLeft, hintTop, usageW + Px(4f), hintH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            }
-            string hint = "";
-            if (mode == Mode.Sending) hint = "正在发送…";
-            else if (!available) hint = "";
-            else if (HasActive()) hint = "Enter 发送 · Shift+Enter 换行";
-            else hint = "Enter 打开会话列表";
-            int hintW = Math.Max(Px(40f), width - pad * 2 - gripW - (usageW > 0 ? usageW + Px(14f) : Px(4f)));
-            modeRect = new Rectangle(pad, hintTop, Px(46f), hintH);
             string label = answerMode == "brief" ? "速答" : answerMode == "normal" ? "普通" : "详细";
-            TextRenderer.DrawText(g, label + " ↻", hintFont, modeRect, colorBrand, TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
-            imageRect = new Rectangle(modeRect.Right, hintTop, png == null ? 0 : Px(72f), hintH);
-            if (png != null) TextRenderer.DrawText(g, "图片 ×", hintFont, imageRect, colorBrand, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
-            TextRenderer.DrawText(g, hint, hintFont, new Rectangle(imageRect.Right, hintTop, Math.Max(1, hintW - modeRect.Width - imageRect.Width), hintH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            Color accent = colorBrand;
+            if (Math.Abs(colorBrand.GetBrightness() - colorBg.GetBrightness()) < .30f)
+                accent = Blend(Color.FromArgb(145, colorText), colorBrand);
+            int bx = modeRect.Left + Px(17f);
+            using (var pen = new Pen(accent, S * 1.4f))
+            {
+                pen.StartCap = pen.EndCap = LineCap.Round;
+                for (int i = -1; i <= 1; i++)
+                    g.DrawLine(pen, bx + i * Px(4f), cy - Px(i == 0 ? 6f : 3f), bx + i * Px(4f), cy + Px(i == 0 ? 6f : 3f));
+            }
+            TextRenderer.DrawText(g, label, rowFont, new Rectangle(modeRect.Left + Px(30f), modeRect.Top,
+                modeRect.Width - Px(31f), modeRect.Height), accent, RowFlags);
+            DrawFooter(g);
+        }
+
+        private void DrawFooter(Graphics g)
+        {
+            int left = footerRect.Left;
+            int y = footerRect.Top, h = footerRect.Height;
+            int grip = footerRect.Right - Px(13f);
+            DrawDragGrip(g, grip, y, h);
+            int right = grip - Px(10f);
+            usageRect = shortcutsRect = Rectangle.Empty;
+            if (usageTokens >= 0)
+            {
+                string count = usageTokens.ToString("N0", CultureInfo.InvariantCulture);
+                string usage = "上轮  " + count + " tokens";
+                if (LabelWidth(g, usage) > footerRect.Width - Px(172f)) usage = count + " tokens";
+                int w = LabelWidth(g, usage) + Px(2f);
+                usageRect = new Rectangle(right - w, y, w, h);
+                TextRenderer.DrawText(g, usage, hintFont, usageRect, colorMuted, RowFlags | TextFormatFlags.Right);
+                right = usageRect.Left - Px(14f);
+            }
+            if (!imageRect.IsEmpty)
+            {
+                TextRenderer.DrawText(g, "图片  ×", hintFont, imageRect, colorText, RowFlags);
+                left = imageRect.Right;
+            }
+            int remaining = right - left;
+            string status = mode == Mode.Sending ? "正在发送…" : !available ? "" :
+                pickerOpen ? "↑ ↓ 选择     Enter 确认" : !HasActive() ? "Enter 选择会话" : null;
+            if (status != null)
+            {
+                if (LabelWidth(g, status) <= remaining)
+                    TextRenderer.DrawText(g, status, hintFont, new Rectangle(left, y, remaining, h), colorMuted, RowFlags);
+                return;
+            }
+            int origin = left;
+            string[] keys = { "Enter", "Shift+Enter" };
+            string[] actions = { "发送", "换行" };
+            for (int i = 0; i < keys.Length; i++)
+            {
+                int keyW = KeycapWidth(g, keys[i]);
+                int textW = LabelWidth(g, actions[i]) + Px(2f);
+                int end = left + keyW + Px(6f) + textW;
+                if (end > right) break;
+                DrawKeycap(g, keys[i], left, y, h);
+                TextRenderer.DrawText(g, actions[i], hintFont, new Rectangle(end - textW, y, textW, h), colorMuted, RowFlags);
+                shortcutsRect = new Rectangle(origin, y, end - origin, h);
+                left = end + Px(14f);
+            }
         }
 
         private void DrawDragGrip(Graphics g, int left, int top, int height)
@@ -1952,8 +2066,7 @@ namespace QuickAwakeHelper
             if (errorMessage == null) return;
             int width = ClientSize.Width;
             int pad = Px(16f);
-            int hintTop = input.Top + input.Height + Px(7f) + Px(24f) + Px(3f);
-            int y = hintTop + Px(18f) + Px(6f);
+            int y = footerRect.Bottom + Px(6f);
             int rowH = Px(18f);
             int right = width - pad;
             int textRight = right;
@@ -2068,6 +2181,15 @@ namespace QuickAwakeHelper
             {
                 g.DrawPath(pen, path);
             }
+            if (dragging && candidateSide != 0)
+            {
+                int x = candidateSide < 0 ? Px(5f) : Width - Px(5f);
+                using (Pen guide = new Pen(colorBrand, Px(4f)))
+                {
+                    guide.StartCap = guide.EndCap = LineCap.Round;
+                    g.DrawLine(guide, x, Px(26f), x, Height - Px(26f));
+                }
+            }
         }
     }
 
@@ -2080,11 +2202,12 @@ namespace QuickAwakeHelper
         protected override void WndProc(ref Message m)
         {
             base.WndProc(ref m);
-            if (m.Msg == 0x000F && TextLength == 0 && Placeholder.Length > 0 && ClientSize.Width > 4 && ClientSize.Height > 4)
+            bool printing = (m.Msg == 0x0317 || m.Msg == 0x0318) && m.WParam != IntPtr.Zero;
+            if ((m.Msg == 0x000F || printing) && TextLength == 0 && Placeholder.Length > 0 && ClientSize.Width > 4 && ClientSize.Height > 4)
             {
                 try
                 {
-                    using (Graphics g = Graphics.FromHwnd(Handle))
+                    using (Graphics g = printing ? Graphics.FromHdc(m.WParam) : Graphics.FromHwnd(Handle))
                     {
                         TextRenderer.DrawText(
                             g,
@@ -2092,7 +2215,7 @@ namespace QuickAwakeHelper
                             Font,
                             new Rectangle(1, 0, ClientSize.Width - 2, ClientSize.Height),
                             PlaceholderColor,
-                            TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPadding);
+                            TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                     }
                 }
                 catch { }
