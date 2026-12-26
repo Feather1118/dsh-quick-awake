@@ -35,7 +35,7 @@ export class QuickAwakeTracker {
   private disposed = false
   private readonly heartbeat: ReturnType<typeof setInterval>
 
-  constructor(private readonly connection: ConnectionFace) {
+  constructor(private readonly connection: ConnectionFace, private readonly open: (id: string) => void) {
     // The Host may be reloaded (plugin re-enabled, companion crash recovery)
     // without this page reloading; a periodic resend restores the target a few
     // seconds later instead of waiting for the next session switch.
@@ -102,7 +102,10 @@ export class QuickAwakeTracker {
     try {
       const promise = this.connection.rpc.call(RPC_CHANNEL, RPC.REPORT_ACTIVE, payload)
       if (promise !== null && typeof promise === 'object' && 'catch' in promise) {
-        ;(promise as Promise<unknown>).catch(() => { /* the Host is unreachable; the next change retries */ })
+        ;(promise as Promise<any>).then(result => {
+          const id = result?.value?.openSession
+          if (!this.disposed && typeof id === 'string' && id) this.open(id)
+        }).catch(() => { /* the Host is unreachable; the next change retries */ })
       }
     } catch {
       // A missing RPC bridge only means the Host is not loaded in this page.
@@ -110,7 +113,8 @@ export class QuickAwakeTracker {
   }
 
   private resend(): void {
-    if (this.disposed || this.entries.size === 0) return
+    if (this.disposed) return
+    if (this.entries.size === 0) { this.report({ sessionId: null }); return }
     let bestId = ''
     let best: TrackedSession | null = null
     for (const [sessionId, entry] of this.entries) {

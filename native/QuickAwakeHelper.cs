@@ -93,6 +93,7 @@ namespace QuickAwakeHelper
         {
             client = new TcpClient();
             client.NoDelay = true;
+            client.SendTimeout = 3000;
             client.Connect(hostName, port);
             NetworkStream stream = client.GetStream();
             reader = new StreamReader(stream, new UTF8Encoding(false), false, 65536);
@@ -194,7 +195,30 @@ namespace QuickAwakeHelper
         public void Request(string method, Dictionary<string, object> parameters, Action<Dictionary<string, object>> callback)
         {
             string id = "c" + Interlocked.Increment(ref sequence).ToString(CultureInfo.InvariantCulture);
-            if (callback != null) { lock (pendingLock) { pending[id] = callback; } }
+            if (callback != null)
+            {
+                lock (pendingLock)
+                {
+                    var timeout = new System.Threading.Timer(delegate
+                    {
+                        Action<Dictionary<string, object>> cb;
+                        lock (pendingLock)
+                        {
+                            if (!pending.TryGetValue(id, out cb)) return;
+                            pending.Remove(id);
+                        }
+                        var error = new Dictionary<string, object>();
+                        error["code"] = "quick-awake/unknown";
+                        error["message"] = "请求超时，结果未知，请先在 DSH 核对。";
+                        try { cb(new Dictionary<string, object> { { "ok", false }, { "error", error } }); } catch { }
+                    }, null, 25000, System.Threading.Timeout.Infinite);
+                    pending[id] = delegate(Dictionary<string, object> result)
+                    {
+                        timeout.Dispose();
+                        callback(result);
+                    };
+                }
+            }
             Dictionary<string, object> message = new Dictionary<string, object>();
             message["type"] = "request";
             message["id"] = id;
@@ -349,6 +373,14 @@ namespace QuickAwakeHelper
         private string sentTitle = null;
         private Rectangle linkRect = Rectangle.Empty;
         private Rectangle retryRect = Rectangle.Empty;
+        private string png;
+        private Rectangle imageRect;
+        private readonly PlaceholderTextBox search = new PlaceholderTextBox();
+        private readonly List<Dictionary<string, object>> allSessions = new List<Dictionary<string, object>>();
+        private string answerMode = "brief", lastMode, lastSession;
+        private Rectangle modeRect, copyRect, expandRect, openRect;
+        private bool expanded, copied;
+        private readonly TextBox readerBox = new TextBox();
         private Rectangle replyRect = Rectangle.Empty;
         private Rectangle targetRect = Rectangle.Empty;
         private Rectangle newRect = Rectangle.Empty;
@@ -360,6 +392,54 @@ namespace QuickAwakeHelper
         private Point dragStartScreen = Point.Empty;
         private Point dragStartLocation = Point.Empty;
         private bool userPositioned = false;
+        private bool followMouse, autoHide, toggleKey, remember = true;
+        private readonly string preferences = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DSH", "QuickAwake", "window.ini");
+
+        private void SaveWindow()
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(preferences));
+                File.WriteAllLines(preferences, new string[] {
+                    remember.ToString(), followMouse.ToString(), autoHide.ToString(), toggleKey.ToString(),
+                    (remember && userPositioned).ToString(), Left.ToString(), Top.ToString(), answerMode
+                });
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        private void ConfigureWindow()
+        {
+            try
+            {
+                string[] settings = File.ReadAllLines(preferences);
+                if (settings.Length == 8)
+                {
+                    remember = settings[0] == "True";
+                    followMouse = settings[1] == "True";
+                    autoHide = settings[2] == "True";
+                    toggleKey = settings[3] == "True";
+                    int x, y;
+                    if (remember && settings[4] == "True" && int.TryParse(settings[5], out x) && int.TryParse(settings[6], out y))
+                    {
+                        Location = new Point(x, y);
+                        userPositioned = true;
+                    }
+                    if (settings[7] == "normal" || settings[7] == "detail") answerMode = settings[7];
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            var menu = new ContextMenuStrip();
+            menu.Items.Add(new ToolStripMenuItem("记住拖动位置", null, delegate { remember = !remember; SaveWindow(); }) { Checked = remember, CheckOnClick = true });
+            menu.Items.Add(new ToolStripMenuItem("在鼠标所在屏幕唤醒", null, delegate { followMouse = !followMouse; SaveWindow(); }) { Checked = followMouse, CheckOnClick = true });
+            menu.Items.Add(new ToolStripMenuItem("失焦时隐藏", null, delegate { autoHide = !autoHide; SaveWindow(); }) { Checked = autoHide, CheckOnClick = true });
+            menu.Items.Add(new ToolStripMenuItem("再次按快捷键隐藏", null, delegate { toggleKey = !toggleKey; SaveWindow(); }) { Checked = toggleKey, CheckOnClick = true });
+            menu.Items.Add("重置位置", null, delegate { userPositioned = false; ShowQuick(); SaveWindow(); });
+            ContextMenuStrip = menu;
+            Deactivate += delegate { if (autoHide && !menu.Visible) HideQuick(); };
+        }
         private readonly List<Rectangle> pickerRowRects = new List<Rectangle>();
         private readonly List<Dictionary<string, object>> sessions = new List<Dictionary<string, object>>();
         private string viewingSessionId = null;
@@ -427,6 +507,26 @@ namespace QuickAwakeHelper
             input.LostFocus += delegate { Invalidate(); };
             input.MouseWheel += PickerMouseWheel;
             Controls.Add(input);
+            readerBox.Multiline = true;
+            readerBox.ReadOnly = true;
+            readerBox.BorderStyle = BorderStyle.None;
+            readerBox.ScrollBars = ScrollBars.Vertical;
+            readerBox.Font = replyFont;
+            readerBox.Visible = false;
+            Controls.Add(readerBox);
+            search.Placeholder = "搜索最近会话…";
+            search.BorderStyle = BorderStyle.None;
+            search.Font = bodyFont;
+            search.Visible = false;
+            search.TextChanged += delegate { FilterSessions(); SyncPickerToTarget(); Relayout(); Invalidate(); };
+            Controls.Add(search);
+            search.BringToFront();
+            AllowDrop = true;
+            DragEnter += delegate(object sender, DragEventArgs args) {
+                if (mode == Mode.Input && !pickerOpen && args.Data.GetDataPresent(DataFormats.FileDrop))
+                    args.Effect = DragDropEffects.Copy;
+            };
+            DragDrop += DropFile;
 
             sentTimer = new Timer();
             sentTimer.Interval = 1200;
@@ -443,6 +543,7 @@ namespace QuickAwakeHelper
 
             CreateControl();
             IntPtr handle = Handle;
+            ConfigureWindow();
             Relayout();
         }
 
@@ -561,9 +662,10 @@ namespace QuickAwakeHelper
                 int replyW = width - Px(24f);
                 int innerPad = Px(14f);
                 int textW = Math.Max(Px(80f), replyW - innerPad * 2);
-                int measuredReply = MeasureHeight(ReplyBody(), replyFont, textW);
+                string sample = ReplyBody();
+                int measuredReply = MeasureHeight(sample.Length > 1000 ? sample.Substring(0, 1000) : sample, replyFont, textW);
                 int lines = Math.Max(1, (int)Math.Round((double)measuredReply / replyLineH));
-                int shownLines = Math.Min(4, lines);
+                int shownLines = expanded ? Math.Max(4, Math.Min(15, (Screen.FromControl(this).WorkingArea.Height - Px(pickerOpen ? 530f : 300f)) / replyLineH)) : Math.Min(4, lines);
                 int textH = shownLines * replyLineH;
                 int panelH = Px(10f) + labelH + Px(4f) + textH + Px(11f);
                 replyRect = new Rectangle(Px(12f), Px(12f), replyW, panelH);
@@ -572,13 +674,28 @@ namespace QuickAwakeHelper
             {
                 replyRect = Rectangle.Empty;
             }
+            readerBox.Visible = expanded && HasReply();
+            if (expanded && HasReply())
+            {
+                readerBox.Bounds = new Rectangle(replyRect.Left + Px(14f), replyRect.Top + Px(14f) + labelH,
+                    replyRect.Width - Px(28f), replyRect.Height - Px(25f) - labelH);
+                readerBox.BackColor = Blend(Color.FromArgb(16, colorText), colorBg);
+                readerBox.ForeColor = colorText;
+                string body = ReplyBody().Replace("\r\n", "\n").Replace("\n", "\r\n");
+                if (readerBox.Text != body)
+                {
+                    readerBox.Text = body;
+                    if (replyStatus == "streaming") { readerBox.SelectionStart = body.Length; readerBox.ScrollToCaret(); }
+                }
+            }
+            else if (readerBox.TextLength > 0) readerBox.Clear();
             int baseTop = HasReply() ? replyRect.Bottom + Px(12f) : 0;
 
             input.Left = pad;
             input.Top = baseTop + top;
             input.Width = inputWidth;
             input.ReadOnly = mode == Mode.Sending;
-            input.Visible = true;
+            input.Visible = !pickerOpen;
 
             int line = LineHeight(bodyFont);
             int measuredInput = MeasureHeight(input.Text, bodyFont, inputWidth);
@@ -621,6 +738,11 @@ namespace QuickAwakeHelper
             ResumeLayout(false);
             ApplyRegion();
 
+            search.Bounds = input.Bounds;
+            search.BackColor = colorBg;
+            search.ForeColor = colorText;
+            search.PlaceholderColor = colorMuted;
+            search.Visible = pickerOpen;
             if (Visible) ClampToScreen();
         }
 
@@ -688,6 +810,7 @@ namespace QuickAwakeHelper
         {
             if (!available || mode != Mode.Input) return;
             if (pickerOpen) { ClosePicker(); return; }
+            search.Clear();
             pickerOpen = true;
             errorMessage = null;
             errorRetry = false;
@@ -695,6 +818,7 @@ namespace QuickAwakeHelper
             SyncPickerToTarget();
             Relayout();
             Invalidate();
+            search.Focus();
             RequestRefreshSessions();
         }
 
@@ -816,7 +940,8 @@ namespace QuickAwakeHelper
 
         private bool IsComposing()
         {
-            IntPtr context = Native.ImmGetContext(input.Handle);
+            IntPtr owner = pickerOpen ? search.Handle : input.Handle;
+            IntPtr context = Native.ImmGetContext(owner);
             if (context == IntPtr.Zero) return false;
             try
             {
@@ -825,33 +950,98 @@ namespace QuickAwakeHelper
             }
             finally
             {
-                Native.ImmReleaseContext(input.Handle, context);
+                Native.ImmReleaseContext(owner, context);
             }
+        }
+
+        private void AttachImage(Image image)
+        {
+            if (image == null || (long)image.Width * image.Height > 20000000) throw new Exception("图片过大。");
+            using (var stream = new MemoryStream())
+            {
+                image.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
+                if (stream.Length > 2097152) throw new Exception("PNG 超过 2 MiB，请裁剪后再试。");
+                png = Convert.ToBase64String(stream.ToArray());
+            }
+            errorMessage = null;
+            errorRetry = false;
+            Relayout(); Invalidate();
+        }
+
+        private void DropFile(object sender, DragEventArgs e)
+        {
+            if (mode != Mode.Input || pickerOpen) return;
+            try
+            {
+                string[] files = (string[])e.Data.GetData(DataFormats.FileDrop);
+                if (files == null || files.Length != 1) throw new Exception("请一次拖入一个文件。");
+                string file = files[0];
+                string ext = Path.GetExtension(file).ToLowerInvariant();
+                long size = new FileInfo(file).Length;
+                if (ext == ".png" || ext == ".jpg" || ext == ".jpeg")
+                {
+                    if (size > 8388608) throw new Exception("图片文件超过 8 MiB。");
+                    using (Image img = Image.FromFile(file)) AttachImage(img);
+                }
+                else if (ext == ".txt" || ext == ".md" || ext == ".json" || ext == ".csv")
+                {
+                    if (size > 200000) throw new Exception("文件过大。");
+                    string text = File.ReadAllText(file, new UTF8Encoding(false, true));
+                    if (text.IndexOf('\0') >= 0 || input.TextLength + text.Length > input.MaxLength)
+                        throw new Exception("内容无效或超过输入上限。");
+                    input.SelectedText = text;
+                }
+                else throw new Exception("支持 PNG、JPEG、TXT、MD、CSV 和 JSON。");
+            }
+            catch (Exception ex) { errorMessage = ex.Message; errorRetry = false; Relayout(); Invalidate(); }
+        }
+
+        private void FilterSessions()
+        {
+            string query = search.Text.Trim();
+            sessions.Clear();
+            foreach (var row in allSessions)
+                if (query.Length == 0 || (Bridge.GetString(row, "title") ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                    sessions.Add(row);
+            EnsurePickerVisible();
         }
 
         private void InputKeyDown(object sender, KeyEventArgs e)
         {
             if (pickerOpen) return;
+            if (mode == Mode.Input && e.Control && e.KeyCode == Keys.V)
+            {
+                try
+                {
+                    if (Clipboard.ContainsImage() && !Clipboard.ContainsText())
+                    {
+                        e.SuppressKeyPress = true;
+                        using (Image image = Clipboard.GetImage()) AttachImage(image);
+                        return;
+                    }
+                }
+                catch (Exception ex) { errorMessage = ex.Message; Relayout(); Invalidate(); return; }
+            }
             if (e.KeyCode != Keys.Enter) return;
             if ((Control.ModifierKeys & Keys.Shift) == Keys.Shift) return;
             if (IsComposing()) return;
             e.SuppressKeyPress = true;
             e.Handled = true;
-            HandleEnter();
+            HandleEnter(e.Control);
         }
 
-        private void HandleEnter()
+        private void HandleEnter(bool normal)
         {
             if (mode != Mode.Input) return;
             if (pickerOpen) { ChooseSession(pickerIndex); return; }
             if (!available) return;
             if (!HasActive()) { OpenPicker(); return; }
-            Submit();
+            Submit(normal);
         }
 
         private bool SendButtonActive()
         {
-            return mode == Mode.Input && available && input.Text.Trim().Length > 0;
+            return mode == Mode.Input && !pickerOpen && !creatingSession && available && (input.Text.Trim().Length > 0 || png != null);
         }
 
         private void OnSendButton()
@@ -886,6 +1076,7 @@ namespace QuickAwakeHelper
                 return;
             }
             if (!pickerOpen) return;
+            if (IsComposing()) return;
             if (e.KeyCode == Keys.Down) { e.Handled = true; e.SuppressKeyPress = true; MovePicker(1); return; }
             if (e.KeyCode == Keys.Up) { e.Handled = true; e.SuppressKeyPress = true; MovePicker(-1); return; }
             if (e.KeyCode == Keys.PageDown) { e.Handled = true; e.SuppressKeyPress = true; MovePicker(PickerVisibleRows); return; }
@@ -909,7 +1100,7 @@ namespace QuickAwakeHelper
         {
             if (m.Msg == 0x0312 && m.WParam.ToInt32() == HotkeyId)
             {
-                ShowQuick();
+                if (toggleKey && Visible) HideQuick(); else ShowQuick();
                 return;
             }
             base.WndProc(ref m);
@@ -937,13 +1128,13 @@ namespace QuickAwakeHelper
 
             // Resident at the top edge of the primary screen until the user drags it;
             // a dragged location is kept for the rest of this run, across hide/show.
-            if (userPositioned)
+            if (userPositioned && (!followMouse || Screen.FromControl(this).DeviceName == Screen.FromPoint(Cursor.Position).DeviceName))
             {
                 ClampToScreen();
             }
             else
             {
-                Rectangle area = Screen.PrimaryScreen.WorkingArea;
+                Rectangle area = (followMouse ? Screen.FromPoint(Cursor.Position) : Screen.PrimaryScreen).WorkingArea;
                 int x = area.Left + Math.Max(0, (area.Width - Width) / 2);
                 int y = area.Top;
                 Location = new Point(x, y);
@@ -1023,11 +1214,14 @@ namespace QuickAwakeHelper
                     sessions.Insert(0, pinnedRow);
                 }
             }
-            EnsurePickerVisible();
+            allSessions.Clear();
+            allSessions.AddRange(sessions);
+            FilterSessions();
 
             Dictionary<string, object> reply = Bridge.GetObject(state, "reply");
-            if (reply == null)
+            if (reply == null || Bridge.GetString(reply, "sessionId") != activeSessionId)
             {
+                expanded = copied = false;
                 replyStatus = null;
                 replyText = "";
             }
@@ -1036,6 +1230,8 @@ namespace QuickAwakeHelper
                 string status = Bridge.GetString(reply, "status");
                 string text = Bridge.GetString(reply, "text");
                 replyStatus = string.IsNullOrEmpty(status) ? null : status;
+                if (text != replyText) copied = false;
+                if (status == "thinking") expanded = false;
                 replyText = text == null ? "" : text;
             }
 
@@ -1166,11 +1362,12 @@ namespace QuickAwakeHelper
             input.Invalidate();
         }
 
-        private void Submit()
+        private void Submit(bool normal = false)
         {
             if (mode != Mode.Input) return;
+            if (creatingSession || !available || !HasActive()) return;
             string text = input.Text;
-            if (text.Trim().Length == 0) return;
+            if (text.Trim().Length == 0 && png == null) return;
             errorMessage = null;
             errorRetry = false;
             errorNoSession = false;
@@ -1181,6 +1378,11 @@ namespace QuickAwakeHelper
 
             Dictionary<string, object> parameters = new Dictionary<string, object>();
             parameters["text"] = text;
+            if (png != null) parameters["png"] = png;
+            parameters["sessionId"] = activeSessionId;
+            lastMode = normal ? "normal" : answerMode;
+            lastSession = activeSessionId;
+            parameters["mode"] = lastMode;
             bridge.Request("submit", parameters, delegate(Dictionary<string, object> response)
             {
                 try
@@ -1219,13 +1421,7 @@ namespace QuickAwakeHelper
                 errorMessage = null;
                 errorRetry = false;
                 errorNoSession = false;
-                bool hadReply = HasReply();
-                if (!hadReply)
-                {
-                    // Local fallback; the Host normally pushed "thinking" just before this response.
-                    replyStatus = "thinking";
-                    replyText = "";
-                }
+                png = null;
                 if (input.Text.Length > 0) input.Text = "";
                 Relayout();
                 Invalidate();
@@ -1237,7 +1433,12 @@ namespace QuickAwakeHelper
             string message = error == null ? "" : Bridge.GetString(error, "message");
             mode = Mode.Input;
             input.ReadOnly = false;
-            if (code == "quick-awake/no-session")
+            if (code == "quick-awake/unknown" || code == "quick-awake/changed" || code == "quick-awake/transport")
+            {
+                errorMessage = code == "quick-awake/transport" ? "连接中断，请先到 DSH 核对发送结果。" : message;
+                errorRetry = false;
+            }
+            else if (code == "quick-awake/no-session")
             {
                 activeSessionId = null;
                 activeTitle = null;
@@ -1272,7 +1473,11 @@ namespace QuickAwakeHelper
             Relayout();
             Invalidate();
             input.Focus();
+            if (lastSession != activeSessionId) { errorMessage = "目标已变更，请确认后重新发送。"; Relayout(); Invalidate(); return; }
+            string saved = answerMode;
+            answerMode = lastMode;
             Submit();
+            answerMode = saved;
         }
 
         public void HandleSetShortcut(Dictionary<string, object> parameters, Action<Dictionary<string, object>, string, string> respond)
@@ -1477,7 +1682,9 @@ namespace QuickAwakeHelper
                     if (idx != pickerIndex) { pickerIndex = idx; Invalidate(); }
                 }
             }
-            bool clickable = (available && !targetRect.IsEmpty && targetRect.Contains(e.Location))
+            bool clickable = (png != null && imageRect.Contains(e.Location)) || modeRect.Contains(e.Location)
+                || (HasReply() && (copyRect.Contains(e.Location) || expandRect.Contains(e.Location) || openRect.Contains(e.Location)))
+                || (available && !targetRect.IsEmpty && targetRect.Contains(e.Location))
                 || (!newRect.IsEmpty && newRect.Contains(e.Location) && !creatingSession)
                 || (!sendRect.IsEmpty && sendRect.Contains(e.Location) && SendButtonActive())
                 || (!closeRect.IsEmpty && closeRect.Contains(e.Location))
@@ -1490,6 +1697,38 @@ namespace QuickAwakeHelper
         private void FormMouseDown(object sender, MouseEventArgs e)
         {
             if (e.Button != MouseButtons.Left) return;
+            if (png != null && imageRect.Contains(e.Location) && mode == Mode.Input)
+            {
+                png = null; Relayout(); Invalidate(); return;
+            }
+            if (modeRect.Contains(e.Location))
+            {
+                answerMode = answerMode == "brief" ? "normal" : answerMode == "normal" ? "detail" : "brief";
+                SaveWindow();
+                Invalidate(); return;
+            }
+            if (HasReply() && copyRect.Contains(e.Location))
+            {
+                try { if (replyText.Length > 0) { Clipboard.SetText(replyText); copied = true; } }
+                catch (ExternalException) { errorMessage = "剪贴板正忙，请再试一次。"; Relayout(); }
+                Invalidate(); return;
+            }
+            if (HasReply() && expandRect.Contains(e.Location))
+            {
+                expanded = !expanded;
+                Relayout(); Invalidate();
+                if (expanded) readerBox.Focus(); else input.Focus();
+                return;
+            }
+            if (HasReply() && openRect.Contains(e.Location))
+            {
+                SendHostRequest("openMain", new Dictionary<string, object> { { "sessionId", activeSessionId } },
+                    delegate(Dictionary<string, object> result) {
+                        if (ResponseOk(result)) OpenMain();
+                        else { errorMessage = ResponseError(result); Relayout(); Invalidate(); }
+                    });
+                return;
+            }
             if (pickerOpen)
             {
                 int row = PickerRowAt(e.Location);
@@ -1520,6 +1759,12 @@ namespace QuickAwakeHelper
             {
                 dragging = false;
                 Capture = false;
+                Rectangle area = Screen.FromControl(this).WorkingArea;
+                if (Math.Abs(Left - area.Left) < Px(12f)) Left = area.Left;
+                if (Math.Abs(Right - area.Right) < Px(12f)) Left = area.Right - Width;
+                if (Math.Abs(Top - area.Top) < Px(12f)) Top = area.Top;
+                if (Math.Abs(Bottom - area.Bottom) < Px(12f)) Top = area.Bottom - Height;
+                SaveWindow();
             }
         }
 
@@ -1600,7 +1845,15 @@ namespace QuickAwakeHelper
             int padX = Px(14f);
             int y = replyRect.Top + Px(10f);
             int labelH = LineHeight(hintFont);
-            TextRenderer.DrawText(g, "DSH 回复", hintFont, new Rectangle(replyRect.Left + padX, y, replyRect.Width - padX * 2, labelH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, replyStatus == "streaming" ? "DSH 正在回复…" : "DSH 回复", hintFont, new Rectangle(replyRect.Left + padX, y, replyRect.Width - padX * 2, labelH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            openRect = new Rectangle(replyRect.Right - padX - Px(44f), y, Px(44f), labelH);
+            expandRect = new Rectangle(openRect.Left - Px(48f), y, Px(48f), labelH);
+            copyRect = new Rectangle(expandRect.Left - Px(52f), y, Px(52f), labelH);
+            TextFormatFlags flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+            TextRenderer.DrawText(g, "打开", hintFont, openRect, colorBrand, flags);
+            TextRenderer.DrawText(g, expanded ? "收起" : "展开", hintFont, expandRect, colorBrand, flags);
+            TextRenderer.DrawText(g, copied ? "已复制" : "复制", hintFont, copyRect, replyText.Length > 0 ? colorBrand : colorMuted, flags);
+            if (expanded) return;
             y += labelH + Px(4f);
             int bodyH = replyRect.Bottom - Px(11f) - y;
             Color bodyColor = replyStatus == "error" ? colorError : (replyStatus == "done" ? colorText : colorMuted);
@@ -1666,7 +1919,12 @@ namespace QuickAwakeHelper
             else if (HasActive()) hint = "Enter 发送 · Shift+Enter 换行";
             else hint = "Enter 打开会话列表";
             int hintW = Math.Max(Px(40f), width - pad * 2 - gripW - (usageW > 0 ? usageW + Px(14f) : Px(4f)));
-            TextRenderer.DrawText(g, hint, hintFont, new Rectangle(pad, hintTop, hintW, hintH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            modeRect = new Rectangle(pad, hintTop, Px(46f), hintH);
+            string label = answerMode == "brief" ? "速答" : answerMode == "normal" ? "普通" : "详细";
+            TextRenderer.DrawText(g, label + " ↻", hintFont, modeRect, colorBrand, TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            imageRect = new Rectangle(modeRect.Right, hintTop, png == null ? 0 : Px(72f), hintH);
+            if (png != null) TextRenderer.DrawText(g, "图片 ×", hintFont, imageRect, colorBrand, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            TextRenderer.DrawText(g, hint, hintFont, new Rectangle(imageRect.Right, hintTop, Math.Max(1, hintW - modeRect.Width - imageRect.Width), hintH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
 
         private void DrawDragGrip(Graphics g, int left, int top, int height)

@@ -6,26 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-async function loadEsbuild() {
-  const candidates = [
-    resolve(root, 'package.json'),
-    resolve(root, '../next-prompt/package.json'),
-    resolve(root, '../.build-tools/package.json'),
-  ]
-  let lastError
-  for (const anchor of candidates) {
-    try {
-      const requireTool = createRequire(anchor)
-      requireTool.resolve('esbuild')
-      return requireTool('esbuild')
-    } catch (error) {
-      lastError = error
-    }
-  }
-  throw lastError
-}
-
-const { build } = await loadEsbuild()
+const { build } = createRequire(import.meta.url)('esbuild')
 const manifest = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
 if (typeof manifest.name !== 'string' || typeof manifest.dsh?.client !== 'object') {
   throw new Error('quick-awake: package.json needs a name and a dsh.client manifest')

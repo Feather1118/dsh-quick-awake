@@ -6,7 +6,7 @@ import { ActiveSessionReporter } from './Reporter'
 import { QuickAwakeTracker } from './tracker'
 
 /** Core services used during activation; slot props arrive through the standard seat. */
-export const inject = ['slots', 'connection', 'configForms', 'locale']
+export const inject = ['slots', 'connection', 'configForms', 'locale', 'uiWorkspace']
 
 /** Host entry id / configForms namespace of the `quick-awake` row. */
 const CONFIG_NAMESPACE = 'quick-awake'
@@ -18,7 +18,7 @@ export function apply(ctx: Context): void {
   )
   const translate = ctx.locale.bind(settingsLocaleNamespace)
 
-  const tracker = new QuickAwakeTracker(ctx.connection)
+  const tracker = new QuickAwakeTracker(ctx.connection, id => ctx.uiWorkspace.openSession(id))
   ctx.effect(() => () => tracker.dispose(), 'quick-awake: dispose active session reporter')
 
   ctx.effect(

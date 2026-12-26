@@ -86,7 +86,7 @@ export const Config = Schema.object({
 const SUBMIT_TIMEOUT_MS = 20000
 const HELPER_REQUEST_TIMEOUT_MS = 8000
 const COMPANION_CONNECT_TIMEOUT_MS = 8000
-const MAX_SOCKET_BUFFER = 1024 * 1024
+const MAX_SOCKET_BUFFER = 4 * 1024 * 1024
 const SESSION_LIST_LIMIT = 20
 const REPLY_WAIT_SLICE_MS = 20000
 const REPLY_MAX_SLICES = 60
@@ -99,6 +99,10 @@ function rpcFail(code, message) {
   return { ok: false, error: { code, message, details: {} } }
 }
 
+function workspacePath(value) {
+  return typeof value === 'string' && value.trim() && !value.includes('\0') ? value : ''
+}
+
 function parseReport(payload) {
   if (payload === null || typeof payload !== 'object') return { ok: false, message: 'A report payload is required.' }
   const rawId = payload.sessionId
@@ -107,7 +111,7 @@ function parseReport(payload) {
   const sessionId = rawId.trim()
   if (sessionId === '' || sessionId.length > 256) return { ok: false, message: 'sessionId is empty or too long.' }
   const title = cleanLabel(payload.title, 120)
-  const cwd = cleanLabel(payload.cwd, 320)
+  const cwd = workspacePath(payload.cwd)
   let tokens
   if (payload.tokens !== undefined) tokens = sanitizeTokens(payload.tokens)
   return { ok: true, value: { sessionId, title, cwd, tokens } }
@@ -147,6 +151,10 @@ export class QuickAwakeHost {
     this.viewing = null
     this.target = null
     this.sessions = []
+    this.directories = new Map()
+    this.listRevision = 0
+    this.navigation = null
+    this.preview = null
     this.tokens = null
     this.reply = null
     this.replyEpoch = 0
@@ -387,7 +395,7 @@ export class QuickAwakeHost {
       viewingSessionId: this.viewing?.sessionId ?? null,
       pinned: this.target?.pinned === true,
       sessions: this.sessions.map(row => ({ sessionId: row.sessionId, title: row.title, running: row.running })),
-      reply: this.reply ? { status: this.reply.status, text: this.reply.text, title: this.reply.title ?? '' } : null,
+      reply: this.reply && this.reply.sessionId === this.target?.sessionId ? { sessionId: this.reply.sessionId, status: this.reply.status, text: this.reply.text, title: this.reply.title ?? '' } : null,
       tokens: this.tokens,
     }
   }
@@ -396,15 +404,9 @@ export class QuickAwakeHost {
     return this.sessions.find(row => row.sessionId === sessionId)
   }
 
-  firstCwdFor(...ids) {
-    for (const id of ids) {
-      if (typeof id === 'string' && id !== '') {
-        const row = this.sessionFromList(id)
-        if (row && row.cwd) return row.cwd
-      }
-    }
-    for (const row of this.sessions) if (row.cwd) return row.cwd
-    return ''
+  workspace() {
+    const source = this.viewing ?? this.target
+    return source?.cwd || this.directories.get(source?.sessionId) || ''
   }
 
   /** Keep titles/cwds fresh from the last session list without overwriting a newer page report. */
@@ -422,6 +424,7 @@ export class QuickAwakeHost {
 
   /** Read visible sessions once; failures keep the last good list. */
   async refreshSessions() {
+    const revision = ++this.listRevision
     try {
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 5000)
@@ -441,12 +444,14 @@ export class QuickAwakeHost {
           sessionId: item.sessionId,
           title: title || (item.blank === true ? '新会话' : '未命名会话'),
           titled: title !== '',
-          cwd: cleanLabel(item.cwd, 320),
+          cwd: workspacePath(item.cwd),
           running: item.running === true,
           updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0,
         })
       }
       rows.sort((a, b) => b.updatedAt - a.updatedAt)
+      if (revision !== this.listRevision || this.disposed) return this.sessions
+      this.directories = new Map(rows.map(row => [row.sessionId, row.cwd]))
       this.sessions = rows.slice(0, SESSION_LIST_LIMIT)
       this.refreshTitlesFromSessions()
       this.pushState()
@@ -480,7 +485,35 @@ export class QuickAwakeHost {
     }
   }
 
+  stopPreview() {
+    clearTimeout(this.preview?.timer)
+    this.preview = null
+  }
+
+  onStream({ agent, frame }) {
+    const view = this.preview
+    if (!view || view.sessionId !== agent?.session?.id || !frame) return
+    if (frame.type === 'start') {
+      clearTimeout(view.timer)
+      Object.assign(view, { attempt: frame.attemptId, text: '', timer: null, next: 0 })
+      return
+    }
+    if (frame.type !== 'chunk' || view.attempt == null || view.attempt !== frame.attemptId) return
+    if (frame.index !== view.next++) { this.stopPreview(); return }
+    if (frame.chunk?.type !== 'text-delta' || typeof frame.chunk.text !== 'string') return
+    if (view.text.length >= 64000) return
+    view.text = (view.text + frame.chunk.text).slice(0, 64000)
+    if (view.timer) return
+    view.timer = setTimeout(() => {
+      view.timer = null
+      if (this.preview !== view || view.epoch !== this.replyEpoch || view.sessionId !== this.target?.sessionId) return
+      this.reply = { ...this.reply, status: 'streaming', text: view.text }
+      this.pushState()
+    }, 80)
+  }
+
   clearReply() {
+    this.stopPreview()
     this.replyEpoch++
     if (this.replyAbort !== null) {
       try { this.replyAbort.abort() } catch { /* already aborted */ }
@@ -704,9 +737,16 @@ export class QuickAwakeHost {
       const id = typeof message.id === 'string' ? message.id : null
       let response
       try {
-        if (message.method === 'submit') response = await this.submitText(message.params?.text)
+        if (message.method === 'submit') response = await this.submitText(message.params?.text, message.params?.sessionId, message.params?.mode, message.params?.png)
         else if (message.method === 'getState') response = { ok: true, value: this.snapshot() }
-        else if (message.method === 'openMain') response = { ok: true }
+        else if (message.method === 'openMain') {
+          const id = message.params?.sessionId
+          if (!id || id !== this.target?.sessionId) response = rpcFail('quick-awake/changed', '目标会话已变更')
+          else {
+            this.navigation = { id, until: Date.now() + 6000 }
+            response = { ok: true }
+          }
+        }
         else if (message.method === 'refreshSessions') {
           await this.refreshSessions()
           response = { ok: true, value: this.snapshot() }
@@ -732,32 +772,55 @@ export class QuickAwakeHost {
     }
   }
 
-  async submitText(text) {
+  async submitText(text, sessionId, mode, png) {
     const target = this.target
     if (!target) return rpcFail('quick-awake/no-session', '请先选择一个会话。')
-    if (typeof text !== 'string' || text.trim() === '') return rpcFail('quick-awake/empty', 'Cannot send an empty message.')
+    const epochAtSend = this.replyEpoch
+    const current = () => !this.disposed && this.target?.sessionId === sessionId && this.replyEpoch === epochAtSend
+    const changed = () => rpcFail('quick-awake/changed', '目标已变更，请确认后重新发送。')
+    if (!current()) return changed()
+    if (png !== undefined && (typeof png !== 'string' || png.length > 2796204 ||
+        !png.startsWith('iVBORw0KGgo') || !/^[A-Za-z0-9+/]+={0,2}$/.test(png) ||
+        Buffer.from(png, 'base64').length > 2097152)) {
+      return rpcFail('quick-awake/image', '图片格式错误或超出 2 MiB。')
+    }
+    if (typeof text !== 'string' || (!png && text.trim() === '')) return rpcFail('quick-awake/empty', 'Cannot send an empty message.')
     if (text.length > MAX_PROMPT_CHARS) return rpcFail('quick-awake/too-long', 'The message is too long.')
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), SUBMIT_TIMEOUT_MS)
     try {
-      let afterSeq = -1
+      let afterSeq = null
+      let busy = true
       try {
         const state = await this.ctx.sessionController.state({ sessionId: target.sessionId }, controller.signal)
+        busy = Boolean(state?.running || state?.queue?.length)
         if (state !== null && typeof state === 'object' && typeof state.cursor === 'number') afterSeq = state.cursor
       } catch (error) {
         this.log('warn', `quick-awake: could not read reply cursor: ${errorMessage(error)}`)
       }
-      const outgoing = composePromptText(text)
+      if (!current()) return changed()
+      if (controller.signal.aborted) return rpcFail('quick-awake/send-failed', '读取会话超时，未发送。')
+      const outgoing = composePromptText(text, mode)
       const value = await this.ctx.sessionController.prompt({
         requestId: randomUUID(),
         sessionId: target.sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text: outgoing }],
+        content: [
+          ...(outgoing.trim() ? [{ type: 'text', text: outgoing }] : []),
+          ...(png ? [{ type: 'image', mediaType: 'image/png', data: png, name: 'quick-awake.png' }] : []),
+        ],
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, controller.signal)
       if (value && value.accepted === false) throw new Error('DSH did not accept the prompt.')
+      if (!current()) return { ok: true, value: { sessionId, detached: true } }
       this.clearReply()
-      const epoch = ++this.replyEpoch
+      if (afterSeq === null) {
+        this.reply = { status: 'notice', sessionId, text: '已发送，无法定位本次回复，请在 DSH 查看。' }
+        this.pushState()
+        return { ok: true, value: { sessionId } }
+      }
+      const epoch = this.replyEpoch
+      if (!busy) this.preview = { epoch, sessionId, attempt: null, text: '', timer: null }
       this.reply = { status: 'thinking', text: '', sessionId: target.sessionId, title: target.title || '' }
       const replyAbort = new AbortController()
       this.replyAbort = replyAbort
@@ -769,6 +832,8 @@ export class QuickAwakeHost {
       const code = typeof error?.code === 'string' ? error.code : ''
       const message = errorMessage(error)
       this.log('warn', `quick-awake: prompt failed${code ? ` [${code}]` : ''}: ${message}`)
+      if (controller.signal.aborted) return rpcFail('quick-awake/unknown', '发送结果未知，请先到 DSH 核对。')
+      if (!current()) return rpcFail('quick-awake/unknown', '原会话发送失败，请核对目标。')
       if (code === 'session/not-found') {
         if (this.target?.sessionId === target.sessionId) {
           this.clearReply()
@@ -788,7 +853,7 @@ export class QuickAwakeHost {
 
   /** Watch the target session until it goes quiet, then publish its newest visible assistant text. */
   async watchReply(epoch, sessionId, afterSeq, signal) {
-    const active = () => !signal.aborted && !this.disposed && epoch === this.replyEpoch
+    const active = () => !signal.aborted && !this.disposed && epoch === this.replyEpoch && sessionId === this.target?.sessionId
     let emptyIdle = 0
     try {
       for (let slice = 0; slice < REPLY_MAX_SLICES; slice++) {
@@ -807,7 +872,7 @@ export class QuickAwakeHost {
         if (!active()) return
         const reason = value?.reason
         if (reason === 'timeout') continue
-        const text = extractAssistantReply(value?.output?.records)
+        const text = extractAssistantReply(value?.output?.records, 64000)
         if (reason === 'input-required') {
           this.setReplyFor(epoch, 'notice', text !== '' ? text + '\n（需要到 DSH 确认）' : '需要到 DSH 中确认后才能继续。')
           return
@@ -836,9 +901,10 @@ export class QuickAwakeHost {
 
   setReplyFor(epoch, status, text) {
     if (epoch !== this.replyEpoch || this.disposed) return
+    this.stopPreview()
     const sessionId = this.reply?.sessionId ?? this.target?.sessionId ?? ''
     const title = this.target?.sessionId === sessionId ? (this.target?.title ?? '') : (this.reply?.title ?? '')
-    const bounded = typeof text === 'string' ? text.slice(0, 1200) : ''
+    const bounded = typeof text === 'string' ? text.slice(0, 64001) : ''
     this.reply = { status, text: bounded, sessionId, title }
     this.pushState()
     // Titles are generated shortly after a turn; pick up a fresh one for the next paint.
@@ -867,7 +933,12 @@ export class QuickAwakeHost {
   }
 
   async newSession() {
-    const cwd = this.firstCwdFor(this.viewing?.sessionId, this.target?.sessionId)
+    const source = this.viewing ?? this.target
+    if (source && !this.workspace()) await this.refreshSessions()
+    const cwd = this.workspace()
+    if (source && (!cwd || source.sessionId !== (this.viewing ?? this.target)?.sessionId)) {
+      return rpcFail('quick-awake/workspace', '无法确认当前工作目录，请重新选择会话。')
+    }
     const settings = settingsOf(this.config)
     const options = this.options
     if (!options.loaded) {
@@ -876,6 +947,9 @@ export class QuickAwakeHost {
       } else {
         await this.buildOptions()
       }
+    }
+    if (source?.sessionId !== (this.viewing ?? this.target)?.sessionId || this.disposed) {
+      return rpcFail('quick-awake/changed', '会话已切换，请重新新建。')
     }
     let presetId = settings.agentPreset || DEFAULT_AGENT_PRESET
     if (options.presets.length > 0 && !options.presets.some(item => item.id === presetId)) {
@@ -896,6 +970,7 @@ export class QuickAwakeHost {
     if (typeof sessionId !== 'string' || sessionId === '') {
       return rpcFail('quick-awake/create-failed', 'DSH did not return a session id.')
     }
+    let warning = ''
     // Session-local model / reasoning effort. Calling sessionController.selectModel
     // here would also overwrite the DSH global default, so use the Agent's own control.
     try {
@@ -908,6 +983,7 @@ export class QuickAwakeHost {
           provider = chosen.provider
           model = chosen.model
         } else {
+          if (settings.model) warning = '指定模型不可用，已使用默认模型。'
           const def = this.ctx.agentDefaultModel.currentSelection()
           if (def && typeof def.provider === 'string' && typeof def.model === 'string') { provider = def.provider; model = def.model }
         }
@@ -915,24 +991,36 @@ export class QuickAwakeHost {
           let effort = settings.reasoningEffort
           if (effort !== '') {
             const meta = options.models.find(item => item.provider === provider && item.model === model)
-            if (meta && meta.efforts.length === 0) effort = ''
+            if (meta && meta.efforts.length === 0) {
+              effort = ''
+              warning ||= '当前模型不支持推理强度设置。'
+            }
             else if (meta && !meta.efforts.some(item => item.id === effort)) {
               this.log('warn', `quick-awake: effort ${effort} is not supported by ${provider}/${model}; using the model default.`)
               effort = meta.defaultEffort || ''
+              warning ||= '所选推理强度不可用，已使用模型默认值。'
             }
           }
           const selection = { provider, model }
           if (effort !== '') selection.reasoningEffort = effort
-          agent.model.select(selection)
+          await agent.model.select(selection)
+        } else {
+          warning = '未找到可用模型，请在 DSH 确认。'
         }
       } else {
+        warning = '无法设置模型，请在 DSH 确认。'
         this.log('warn', 'quick-awake: the new session agent has no model control; keeping the model default.')
       }
     } catch (error) {
+      warning = '设置模型失败，请在 DSH 确认。'
       this.log('warn', `quick-awake: could not set the new session model: ${errorMessage(error)}`)
+    }
+    if (this.disposed || source?.sessionId !== (this.viewing ?? this.target)?.sessionId) {
+      return rpcFail('quick-awake/changed', '会话已创建，当前目标已变化，请在列表中查看。')
     }
     this.clearReply()
     this.target = { sessionId, title: '新会话', cwd, pinned: true }
+    if (warning) this.reply = { status: 'notice', text: warning, sessionId }
     this.pushState()
     void this.refreshSessions()
     void this.refreshUsage(true)
@@ -959,7 +1047,7 @@ export class QuickAwakeHost {
         } else {
           const listed = this.sessionFromList(incoming.sessionId)
           const title = incoming.title || (listed ? listed.title : '')
-          const cwd = incoming.cwd || (listed ? listed.cwd : '')
+          const cwd = incoming.cwd || this.directories.get(incoming.sessionId) || (this.viewing?.sessionId === incoming.sessionId ? this.viewing.cwd : '')
           this.viewing = { sessionId: incoming.sessionId, title, cwd }
           if (!this.target || !this.target.pinned) {
             const same = this.target?.sessionId === incoming.sessionId
@@ -974,9 +1062,15 @@ export class QuickAwakeHost {
             if (cwd !== '') this.target.cwd = cwd
           }
         }
+        if ((this.target?.sessionId ?? '') !== previousTargetId) {
+          this.clearReply()
+          void this.refreshUsage(true)
+        }
         this.pushState()
-        if ((this.target?.sessionId ?? '') !== previousTargetId) void this.refreshUsage(true)
-        return { ok: true, value: { active: Boolean(this.target) } }
+        const nav = this.navigation
+        this.navigation = null
+        const openSession = nav && nav.until > Date.now() ? nav.id : null
+        return { ok: true, value: { active: Boolean(this.target), openSession } }
       }
 
       if (method === RPC.APPLY) {
@@ -1023,8 +1117,8 @@ export class QuickAwakeHost {
 
   dispose() {
     this.disposed = true
+    this.clearReply()
     if (this.restartTimer !== null) { clearTimeout(this.restartTimer); this.restartTimer = null }
-    if (this.replyAbort !== null) { try { this.replyAbort.abort() } catch { /* already aborted */ } this.replyAbort = null }
     this.stopCompanion()
     this.viewing = null
     this.target = null
@@ -1041,6 +1135,7 @@ export class QuickAwakeHost {
  */
 export function apply(ctx, config = {}) {
   const host = new QuickAwakeHost(ctx, config)
+  ctx.on('agent/assistant-stream', event => host.onStream(event), { global: true })
   ctx.effect(() => {
     void host.start()
     return () => host.dispose()

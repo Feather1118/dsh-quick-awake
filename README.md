@@ -1,4 +1,24 @@
-# Quick Awake · dsh-quick-awake
+# Quick Awake · dsh-quick-awake 0.5.0
+
+[中文使用指南](README.zh.md)
+
+A floating input window for DSH Desktop on Windows. Exit DSH before replacing the plugin. Install the directory containing package.json and restart DSH to load the matching Host, browser bundle and native helper.
+
+## Using 0.5
+
+- Press Win+Shift+Z to focus the window. Right-click the footer for position memory, reset, mouse monitor, hide on blur and hotkey toggling.
+- Click the footer mode to cycle through brief, normal and detailed replies. Ctrl+Enter sends verbatim once. Shift+Enter inserts a newline. Slash commands remain unchanged.
+- Click the target to search recent titles. Switching targets cancels the previous reply monitor and preserves the draft, including images. Verify the target before sending. If delivery is uncertain, check DSH before retrying.
+- Text previews refresh at most once every 80 ms. Busy sessions skip preview and show the latest reply after the queue drains. Copy or expand up to 64,000 characters. Open brings DSH forward and requests navigation on the next page heartbeat, typically within three seconds.
+- Paste an image-only clipboard or drop one PNG/JPEG. The encoded PNG must fit 2 MiB. Click the image indicator to remove it. Image support depends on the model. Dropping TXT, MD, JSON or CSV inserts text into the draft for review.
+- Window preferences and answer mode persist in `%LOCALAPPDATA%\DSH\QuickAwake\window.ini`. Drafts and images stay in memory until sent or discarded. Sent content is handled by DSH.
+- On Windows x64 with Node 24 and .NET Framework, run `npm ci`, `npm run build:client`, `npm run build:helper`, `npm run test:unit` and `powershell -NoProfile -STA -ExecutionPolicy Bypass -File test/native.ps1`.
+
+---
+
+## 0.4 archive
+
+The screenshots, behavior, privacy notes and development results below describe the earlier release.
 
 English | [中文](README.zh.md)
 

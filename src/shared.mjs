@@ -225,11 +225,13 @@ export function cleanLabel(input, maxLength) {
  * Add the short-answer hint to an ordinary prompt. Slash commands stay byte-for-byte
  * intact (appending text would break command parsing); empty input stays empty.
  */
-export function composePromptText(text) {
+export function composePromptText(text, mode = 'brief') {
   if (typeof text !== 'string') return ''
   const trimmedStart = text.replace(/^\s+/, '')
   if (trimmedStart === '' || trimmedStart.startsWith('/')) return text
-  return text.replace(/\s+$/, '') + '\n\n' + BRIEF_ANSWER_NOTE
+  if (mode === 'normal') return text
+  const note = mode === 'detail' ? '（请详细分析，并说明关键步骤。）' : BRIEF_ANSWER_NOTE
+  return text.replace(/\s+$/, '') + '\n\n' + note
 }
 
 /** Collapse whitespace in an assistant reply and bound the value sent to the companion. */
@@ -244,7 +246,7 @@ export function normalizeReplyText(text) {
  * `wait` returns newest-first assistant/message frames. Join only their visible
  * text blocks (not reasoning or tool-call blocks); the newest non-empty one wins.
  */
-export function extractAssistantReply(records) {
+export function extractAssistantReply(records, limit = MAX_REPLY_CHARS) {
   if (!Array.isArray(records)) return ''
   for (const record of records) {
     const event = record?.event ?? record
@@ -255,7 +257,9 @@ export function extractAssistantReply(records) {
       .filter(block => block?.type === 'text' && typeof block.text === 'string')
       .map(block => block.text)
       .join('')
-    const clean = normalizeReplyText(text)
+    const clean = limit === MAX_REPLY_CHARS
+      ? normalizeReplyText(text)
+      : text.length > limit ? text.slice(0, limit) + '…' : text.trim()
     if (clean !== '') return clean
   }
   return ''
