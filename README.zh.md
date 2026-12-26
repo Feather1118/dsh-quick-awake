@@ -1,4 +1,4 @@
-# 快捷唤醒 · Quick Awake 0.6.0
+# 快捷唤醒 · Quick Awake 0.6.1
 
 [English](README.md) · [更新记录](CHANGELOG.md)
 
@@ -12,7 +12,7 @@
 2. 解压完整插件包，在插件管理中添加包含 `package.json` 的目录。升级已有安装时一起替换 Host、客户端和原生程序，避免同时启用两个副本。
 3. 启用插件并重启 DSH Desktop。快捷键冲突时，到设置中的 Quick Awake 更换组合键。这里也能选择新会话使用的模式、模型和推理强度，不会更改 DSH 的全局默认模型。
 
-目标环境为 Windows 10/11 x64 和 DSH Desktop。插件清单声明 DSH 范围为 `^0.3.0-rc.5`。分支上的原生程序由兼容编译器生成，若要在 Windows 本机重建，请使用下方命令。
+目标环境为 Windows 10/11 x64 和 DSH Desktop。插件清单声明 DSH 范围为 `^0.4.0-rc.1`。分支上的原生程序由兼容编译器生成，若要在 Windows 本机重建，请使用下方命令。
 
 ## 草稿与通知
 

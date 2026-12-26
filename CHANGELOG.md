@@ -2,6 +2,10 @@
 
 功能与安装说明见 [中文指南](README.zh.md) 和 [English guide](README.md)。
 
+## 0.6.1
+
+- 适配 DeepSeek Harness 0.4.0-rc.1：插件清单的 DSH 范围更新为 `^0.4.0-rc.1`。
+
 ## 0.6.0 · 开发分支
 
 - 文字草稿按会话隔离，停止输入 500 毫秒后使用当前 Windows 用户的 DPAPI 加密保存。上次回复可选保存。

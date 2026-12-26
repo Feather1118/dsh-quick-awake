@@ -1,4 +1,4 @@
-# Quick Awake 0.6.0
+# Quick Awake 0.6.1
 
 [中文指南](README.zh.md) · [Changelog](CHANGELOG.md)
 
@@ -8,7 +8,7 @@ Press **Win+Shift+Z** to ask a question in DSH Desktop without leaving your curr
 
 ## Install
 
-On Windows 10/11 x64, save any unsent drafts and fully exit DSH before replacing the plugin. Install the directory containing package.json, enable one copy and restart Desktop. Update the Host, browser bundle and helper together. The manifest targets DSH `^0.3.0-rc.5`. The branch includes a cross-compiled .NET helper. Rebuild on Windows with the commands below if preferred.
+On Windows 10/11 x64, save any unsent drafts and fully exit DSH before replacing the plugin. Install the directory containing package.json, enable one copy and restart Desktop. Update the Host, browser bundle and helper together. The manifest targets DSH `^0.4.0-rc.1`. The branch includes a cross-compiled .NET helper. Rebuild on Windows with the commands below if preferred.
 
 Settings → Quick Awake controls the shortcut and new-session preset, model and reasoning effort. Existing sessions and global model defaults are unchanged.
 
