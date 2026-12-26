@@ -141,7 +141,7 @@ namespace QuickAwakeHelper
         private void HandleMessage(Dictionary<string, object> message)
         {
             string type = GetString(message, "type");
-            if (type == "state")
+            if (type == "state" || type == "completion")
             {
                 StateHandler handler = StateReceived;
                 if (handler != null) { try { handler(message); } catch { } }
@@ -333,7 +333,8 @@ namespace QuickAwakeHelper
             catch { return; }
             try { form.BeginInvoke(new Action(delegate { if (!form.IsDisposed) form.ShowInitial(); })); }
             catch { }
-            Application.Run();
+            try { Application.Run(); }
+            finally { form.FlushDraft(); form.Dispose(); }
         }
     }
 
@@ -403,7 +404,8 @@ namespace QuickAwakeHelper
                 File.WriteAllLines(preferences, new string[] {
                     remember.ToString(), followMouse.ToString(), autoHide.ToString(), toggleKey.ToString(),
                     (remember && userPositioned).ToString(), Left.ToString(), Top.ToString(), answerMode,
-                    dockEnabled.ToString(), (remember ? dockSide : 0).ToString()
+                    dockEnabled.ToString(), (remember ? dockSide : 0).ToString(),
+                    saveDrafts.ToString(), saveReplies.ToString(), hideSent.ToString(), notify.ToString()
                 });
             }
             catch (IOException) { }
@@ -433,6 +435,13 @@ namespace QuickAwakeHelper
                         if (dockEnabled && userPositioned)
                             dockSide = settings[9] == "-1" ? -1 : settings[9] == "1" ? 1 : 0;
                     }
+                    if (settings.Length >= 14)
+                    {
+                        saveDrafts = settings[10] != "False";
+                        saveReplies = settings[11] == "True";
+                        hideSent = settings[12] == "True";
+                        notify = settings[13] == "True";
+                    }
                     if (settings[7] == "normal" || settings[7] == "detail") answerMode = settings[7];
                 }
             }
@@ -446,6 +455,7 @@ namespace QuickAwakeHelper
             menu.Items.Add("重置位置", null, delegate { Undock(); userPositioned = false; ShowQuick(); SaveWindow(); });
             ContextMenuStrip = menu;
             SetupDock(menu);
+            SetupMemory(menu);
             Deactivate += delegate {
                 if (menu.Visible || !Visible || tab.Visible || dragging) return;
                 if (dockSide != 0) Fold();
@@ -475,8 +485,13 @@ namespace QuickAwakeHelper
 
         private int sequenceOfShows = 0;
 
-        public QuickForm(Bridge bridge, uint dshPid)
+        public QuickForm(Bridge bridge, uint dshPid) : this(bridge, dshPid, null) { }
+
+        private readonly int systemDpi;
+        public QuickForm(Bridge bridge, uint dshPid, string testDirectory)
         {
+            if (testDirectory != null) preferences = Path.Combine(testDirectory, "window.ini");
+            using (Graphics display = Graphics.FromHwnd(IntPtr.Zero)) systemDpi = (int)Math.Round(display.DpiX);
             this.bridge = bridge;
             this.dshPid = dshPid;
             bodyFont = MakeFont(11.5f, FontStyle.Regular);
@@ -585,7 +600,7 @@ namespace QuickAwakeHelper
         {
             get
             {
-                int dpi = DeviceDpi;
+                int dpi = systemDpi;
                 if (dpi <= 0) dpi = 96;
                 return dpi / 96f;
             }
@@ -768,11 +783,7 @@ namespace QuickAwakeHelper
             search.PlaceholderColor = colorMuted;
             search.Visible = pickerOpen;
             if (Visible && !dragging) ClampToScreen();
-            if (tab.Visible && tab.Waiting != (replyStatus == "done"))
-            {
-                tab.Waiting = replyStatus == "done";
-                tab.Invalidate();
-            }
+            RefreshSignal();
         }
 
         private void ClampToScreen()
@@ -1082,7 +1093,8 @@ namespace QuickAwakeHelper
 
         private void InputTextChanged(object sender, EventArgs e)
         {
-            if (mode == Mode.Sent || mode == Mode.Sending) return;
+            if (restoring || mode == Mode.Sent || mode == Mode.Sending) return;
+            QueueDraft();
             if (errorMessage != null)
             {
                 errorMessage = null;
@@ -1216,7 +1228,7 @@ namespace QuickAwakeHelper
         public void ApplyState(Dictionary<string, object> state)
         {
             if (state == null) return;
-            bool replyBefore = HasReply();
+            if (Bridge.GetString(state, "type") == "completion") { Completion(Bridge.GetObject(state, "reply")); return; }
             object raw;
             if (state.TryGetValue("available", out raw) && raw is bool) available = (bool)raw;
             activeSessionId = null;
@@ -1228,6 +1240,7 @@ namespace QuickAwakeHelper
                 activeTitle = Bridge.GetString(active, "title");
             }
             if (string.IsNullOrEmpty(activeSessionId)) { activeSessionId = null; activeTitle = null; }
+            SwitchDraft(activeSessionId);
             viewingSessionId = Bridge.GetString(state, "viewingSessionId");
 
             sessions.Clear();
@@ -1266,9 +1279,11 @@ namespace QuickAwakeHelper
             Dictionary<string, object> reply = Bridge.GetObject(state, "reply");
             if (reply == null || Bridge.GetString(reply, "sessionId") != activeSessionId)
             {
-                expanded = copied = false;
-                replyStatus = null;
-                replyText = "";
+                if (replyStatus != "saved" || !saveReplies) expanded = copied = false;
+                string previous;
+                bool hasSaved = saveReplies && lastReplies.TryGetValue(draftKey, out previous) && !String.IsNullOrEmpty(previous);
+                replyStatus = hasSaved ? "saved" : null;
+                replyText = hasSaved ? lastReplies[draftKey] : "";
             }
             else
             {
@@ -1276,7 +1291,14 @@ namespace QuickAwakeHelper
                 string text = Bridge.GetString(reply, "text");
                 replyStatus = string.IsNullOrEmpty(status) ? null : status;
                 if (text != replyText) copied = false;
-                if (status == "thinking") expanded = false;
+                if (status == "thinking") { expanded = false; unread = false; }
+                string request = Bridge.GetString(reply, "requestId");
+                if (status == "done" && request != null && seenRequest != request)
+                {
+                    seenRequest = request;
+                    unread = !Visible || !ContainsFocus;
+                    StoreReply(activeSessionId, replyText);
+                }
                 replyText = text == null ? "" : text;
             }
 
@@ -1300,7 +1322,6 @@ namespace QuickAwakeHelper
             }
             Dictionary<string, object> tokens = Bridge.GetObject(state, "tokens");
             if (tokens != null) ApplyTokens(tokens);
-            bool replyAfter = HasReply();
             Relayout();
             Invalidate();
         }
@@ -1416,6 +1437,7 @@ namespace QuickAwakeHelper
             errorMessage = null;
             errorRetry = false;
             errorNoSession = false;
+            FlushDraft();
             mode = Mode.Sending;
             string titleAtSend = activeTitle == null ? "" : activeTitle;
             Relayout();
@@ -1428,6 +1450,7 @@ namespace QuickAwakeHelper
             lastMode = normal ? "normal" : answerMode;
             lastSession = activeSessionId;
             parameters["mode"] = lastMode;
+            parameters["background"] = notify || hideSent;
             bridge.Request("submit", parameters, delegate(Dictionary<string, object> response)
             {
                 try
@@ -1466,14 +1489,18 @@ namespace QuickAwakeHelper
                 errorMessage = null;
                 errorRetry = false;
                 errorNoSession = false;
-                png = null;
-                if (input.Text.Length > 0) input.Text = "";
+                AcceptedDraft(lastSession);
                 Relayout();
                 Invalidate();
-                if (Visible) input.Focus();
+                if (Visible && lastSession == activeSessionId)
+                {
+                    if (hideSent) { if (dockSide != 0) Fold(); else HideQuick(); }
+                    else input.Focus();
+                }
                 return;
             }
 
+            if (lastSession != activeSessionId) { mode = Mode.Input; input.ReadOnly = false; Relayout(); Invalidate(); return; }
             string code = error == null ? "" : Bridge.GetString(error, "code");
             string message = error == null ? "" : Bridge.GetString(error, "message");
             mode = Mode.Input;
@@ -1902,7 +1929,7 @@ namespace QuickAwakeHelper
             int padX = Px(14f);
             int y = replyRect.Top + Px(10f);
             int labelH = LineHeight(hintFont);
-            TextRenderer.DrawText(g, replyStatus == "streaming" ? "DSH 正在回复…" : "DSH 回复", hintFont, new Rectangle(replyRect.Left + padX, y, replyRect.Width - padX * 2, labelH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, replyStatus == "saved" ? "上次回复" : replyStatus == "streaming" ? "DSH 正在回复…" : "DSH 回复", hintFont, new Rectangle(replyRect.Left + padX, y, replyRect.Width - padX * 2, labelH), colorMuted, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             openRect = new Rectangle(replyRect.Right - padX - Px(44f), y, Px(44f), labelH);
             expandRect = new Rectangle(openRect.Left - Px(48f), y, Px(48f), labelH);
             copyRect = new Rectangle(expandRect.Left - Px(52f), y, Px(52f), labelH);

@@ -12,7 +12,8 @@ namespace QuickAwakeHelper
     {
         public int Side;
         public bool Hot;
-        public bool Waiting;
+        public string Signal = "";
+        public double Phase;
         protected override bool ShowWithoutActivation { get { return true; } }
 
         public EdgeTab()
@@ -75,7 +76,10 @@ namespace QuickAwakeHelper
                 g.DrawLine(pen, 14, 38, 14, 23);
                 g.DrawLines(pen, new PointF[] { new PointF(9, 28), new PointF(14, 23), new PointF(19, 28) });
             }
-            using (var accent = new SolidBrush(Waiting ? Color.FromArgb(94, 234, 197) : Color.FromArgb(112, 177, 255)))
+            Color signal = Signal == "busy" ? Color.FromArgb(170 + (int)(80 * Math.Sin(Phase)), 192, 140, 255) :
+                Signal == "notice" ? Color.Orange : Signal == "error" ? Color.Salmon :
+                Signal == "done" ? Color.FromArgb(94, 234, 197) : Color.FromArgb(112, 177, 255);
+            using (var accent = new SolidBrush(signal))
                 g.FillEllipse(accent, 20, 33, 6, 6);
             using (var grip = new Pen(Color.FromArgb(135, Color.White), 1.4f))
             {
@@ -148,6 +152,7 @@ namespace QuickAwakeHelper
             openFraction = 1;
             hoverSince = awaySince = 0;
             tab.Hide();
+            pulse.Stop();
             ApplyRegion();
         }
 
@@ -181,11 +186,12 @@ namespace QuickAwakeHelper
         {
             transition = 0;
             SetTabBounds();
-            tab.Waiting = replyStatus == "done";
+            RefreshSignal();
             waitForExit = tab.Bounds.Contains(Cursor.Position);
             hoverSince = awaySince = 0;
             edgeTimer.Stop();
             tab.Show();
+            RefreshSignal();
             Hide();
         }
 
@@ -201,6 +207,7 @@ namespace QuickAwakeHelper
             showingQuietly = !focus;
             try { Show(); } finally { showingQuietly = false; }
             tab.Hide();
+            pulse.Stop();
             if (focus) { Activate(); BringToFront(); if (pickerOpen) search.Focus(); else input.Focus(); }
             transitionStart = edgeClock.ElapsedMilliseconds;
             edgeTimer.Interval = 15;

@@ -3,7 +3,8 @@ Add-Type -AssemblyName System.Windows.Forms
 $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path "$PSScriptRoot/../bin/QuickAwakeHelper.exe"))
 $bridge = [Activator]::CreateInstance($assembly.GetType('QuickAwakeHelper.Bridge'), @('127.0.0.1',[int]1,'test'))
 $type = $assembly.GetType('QuickAwakeHelper.QuickForm')
-$form = [Activator]::CreateInstance($type, @($bridge, [uint32]0))
+$testDir = Join-Path ([IO.Path]::GetTempPath()) ('quick-awake-' + [Guid]::NewGuid().ToString('N'))
+$form = [Activator]::CreateInstance($type, @($bridge, [uint32]0, $testDir))
 $flags = [Reflection.BindingFlags]'Instance,NonPublic'
 function Read-FieldValue([string]$name) { return ,$type.GetField($name,$flags).GetValue($form) }
 function Invoke-FormMethod([string]$name, [object[]]$values) { $type.GetMethod($name,$flags).Invoke($form,$values) }
@@ -54,6 +55,41 @@ try {
     $state['active']['sessionId'] = 'B'
     $form.ApplyState($state)
     if (Read-FieldValue 'replyStatus') { throw 'Stale reply' }
+    if ((Read-FieldValue 'input').Text -or (Read-FieldValue 'png')) { throw 'Draft or image leaked to B' }
+    (Read-FieldValue 'input').Text = 'draft for B'
+    $form.FlushDraft()
+    $protectedFiles = @(Get-ChildItem -LiteralPath (Join-Path $testDir sessions) -Filter '*.draft')
+    if ($protectedFiles.Count -ne 2) { throw 'Expected one DPAPI file per session' }
+    foreach ($item in $protectedFiles) {
+        $bytes = [IO.File]::ReadAllBytes($item.FullName)
+        if ([Text.Encoding]::UTF8.GetString($bytes).Contains('draft')) { throw 'Plaintext draft' }
+    }
+    $restored = [Activator]::CreateInstance($type, @($bridge, [uint32]0, $testDir))
+    try {
+        $restored.ApplyState($state)
+        if ($type.GetField('input',$flags).GetValue($restored).Text -ne 'draft for B') { throw 'Restart did not restore B' }
+        $state['active']['sessionId'] = 'A'
+        $restored.ApplyState($state)
+        if ($type.GetField('input',$flags).GetValue($restored).Text -ne 'draft') { throw 'Restart did not restore A' }
+        if ($type.GetField('png',$flags).GetValue($restored)) { throw 'Image persisted to disk' }
+        $type.GetField('saveReplies',$flags).SetValue($restored,$true)
+        $reply['requestId'] = 'test-1'
+        $restored.ApplyState($state)
+        if (@(Get-ChildItem -LiteralPath (Join-Path $testDir sessions) -Filter '*.reply').Count -ne 1) { throw 'Reply was not saved' }
+        $type.GetMethod('AcceptedDraft',$flags).Invoke($restored,@('B'))
+        if ($type.GetField('input',$flags).GetValue($restored).Text -ne 'draft') { throw 'Late ACK erased A' }
+        $type.GetMethod('AcceptedDraft',$flags).Invoke($restored,@('A'))
+        if (@(Get-ChildItem -LiteralPath (Join-Path $testDir sessions) -Filter '*.draft').Count) { throw 'Accepted drafts remain' }
+    } finally { $restored.Dispose() }
+    $form.ApplyState($state)
+    if ((Read-FieldValue 'input').Text -ne 'draft' -or !(Read-FieldValue 'png')) { throw 'Session switch lost A' }
+    $reply['status'] = 'thinking'
+    $form.ApplyState($state)
+    if ((Read-FieldValue 'tab').Signal -ne 'busy') { throw 'Missing busy signal' }
+    $reply['status'] = 'done'
+    $reply['requestId'] = 'test-2'
+    $form.ApplyState($state)
+    if ((Read-FieldValue 'tab').Signal -ne 'done') { throw 'Missing unread signal' }
     (Read-FieldValue 'search').Text = 'no matches'
     if ((Read-FieldValue 'sessions').Count -ne 0) { throw 'Search did not filter' }
     # Exercise both sides, including negative coordinates on a secondary desktop.
@@ -104,4 +140,14 @@ try {
     Invoke-FormMethod 'Undock' @()
     if ((Read-FieldValue 'edgeTimer').Enabled -or (Read-FieldValue 'dockSide') -ne 0) { throw 'Undock failed' }
     Write-Output 'Native form and edge dock checks passed'
-} finally { $form.Dispose() }
+} finally {
+    $form.Dispose()
+    if (Test-Path -LiteralPath $testDir) {
+        $sessionDir = Join-Path $testDir sessions
+        if (Test-Path -LiteralPath $sessionDir) {
+            Get-ChildItem -LiteralPath $sessionDir -File | Remove-Item
+            Remove-Item -LiteralPath $sessionDir
+        }
+        Remove-Item -LiteralPath $testDir
+    }
+}

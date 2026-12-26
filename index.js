@@ -1,4 +1,5 @@
 /** Host half of Quick Awake: session target, config, and the authenticated bridge to the tiny native companion. */
+import { observeTurn, resultFor } from './src/turn.mjs'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
@@ -16,7 +17,6 @@ import {
   RPC_CHANNEL,
   cleanLabel,
   composePromptText,
-  extractAssistantReply,
   extractLastTurnUsage,
   sanitizeTokens,
   settingsOf,
@@ -154,6 +154,8 @@ export class QuickAwakeHost {
     this.directories = new Map()
     this.listRevision = 0
     this.navigation = null
+    this.jobs = new Map()
+    this.results = new Map()
     this.preview = null
     this.tokens = null
     this.reply = null
@@ -395,7 +397,9 @@ export class QuickAwakeHost {
       viewingSessionId: this.viewing?.sessionId ?? null,
       pinned: this.target?.pinned === true,
       sessions: this.sessions.map(row => ({ sessionId: row.sessionId, title: row.title, running: row.running })),
-      reply: this.reply && this.reply.sessionId === this.target?.sessionId ? { sessionId: this.reply.sessionId, status: this.reply.status, text: this.reply.text, title: this.reply.title ?? '' } : null,
+      reply: this.reply && this.reply.sessionId === this.target?.sessionId
+        ? { ...this.reply, title: this.reply.title ?? '' }
+        : this.results.get(this.target?.sessionId) ?? null,
       tokens: this.tokens,
     }
   }
@@ -490,10 +494,26 @@ export class QuickAwakeHost {
     this.preview = null
   }
 
+  onEvent(session, event) {
+    const job = this.jobs.get(session?.id)
+    if (!job) return
+    observeTurn(job, event)
+    if (job.closed && job.accepted) this.completeTurn(job)
+  }
+
+  completeTurn(job) {
+    const result = resultFor(job)
+    if (result) this.finishJob(job, result.status, result.text)
+    else this.finishJob(job, 'notice', '无法确认独立的文字回复，请在 DSH 查看。')
+  }
+
   onStream({ agent, frame }) {
     const view = this.preview
     if (!view || view.sessionId !== agent?.session?.id || !frame) return
+    const job = this.jobs.get(view.sessionId)
+    if (!job || job.turn == null || job.mixed) return
     if (frame.type === 'start') {
+      if (job.turn !== frame.turn) { this.stopPreview(); return }
       clearTimeout(view.timer)
       Object.assign(view, { attempt: frame.attemptId, text: '', timer: null, next: 0 })
       return
@@ -515,7 +535,10 @@ export class QuickAwakeHost {
   clearReply() {
     this.stopPreview()
     this.replyEpoch++
+    const previous = this.jobs.get(this.reply?.sessionId)
+    if (previous?.background && !this.disposed) this.replyAbort = null
     if (this.replyAbort !== null) {
+      if (previous?.controller === this.replyAbort) this.jobs.delete(previous.sessionId)
       try { this.replyAbort.abort() } catch { /* already aborted */ }
       this.replyAbort = null
     }
@@ -737,8 +760,21 @@ export class QuickAwakeHost {
       const id = typeof message.id === 'string' ? message.id : null
       let response
       try {
-        if (message.method === 'submit') response = await this.submitText(message.params?.text, message.params?.sessionId, message.params?.mode, message.params?.png)
+        if (message.method === 'submit') response = await this.submitText(message.params?.text, message.params?.sessionId, message.params?.mode, message.params?.png, message.params?.background === true)
         else if (message.method === 'getState') response = { ok: true, value: this.snapshot() }
+        else if (message.method === 'recall') {
+          const result = this.results.get(message.params?.sessionId)
+          if (!result || result.requestId !== message.params?.requestId) {
+            response = rpcFail('quick-awake/expired', '该通知已过期，请在 DSH 查看。')
+          } else {
+            this.clearReply()
+            this.target = { sessionId: result.sessionId, title: result.title, pinned: true, cwd: this.directories.get(result.sessionId) || '' }
+            this.reply = result
+            this.pushState()
+            void this.refreshUsage(true)
+            response = { ok: true, value: this.snapshot() }
+          }
+        }
         else if (message.method === 'openMain') {
           const id = message.params?.sessionId
           if (!id || id !== this.target?.sessionId) response = rpcFail('quick-awake/changed', '目标会话已变更')
@@ -772,7 +808,7 @@ export class QuickAwakeHost {
     }
   }
 
-  async submitText(text, sessionId, mode, png) {
+  async submitText(text, sessionId, mode, png, background = false) {
     const target = this.target
     if (!target) return rpcFail('quick-awake/no-session', '请先选择一个会话。')
     const epochAtSend = this.replyEpoch
@@ -787,6 +823,7 @@ export class QuickAwakeHost {
     if (typeof text !== 'string' || (!png && text.trim() === '')) return rpcFail('quick-awake/empty', 'Cannot send an empty message.')
     if (text.length > MAX_PROMPT_CHARS) return rpcFail('quick-awake/too-long', 'The message is too long.')
     const controller = new AbortController()
+    const job = { id: randomUUID(), sessionId, title: target.title || '', background, controller: new AbortController() }
     const timer = setTimeout(() => controller.abort(), SUBMIT_TIMEOUT_MS)
     try {
       let afterSeq = null
@@ -801,8 +838,13 @@ export class QuickAwakeHost {
       if (!current()) return changed()
       if (controller.signal.aborted) return rpcFail('quick-awake/send-failed', '读取会话超时，未发送。')
       const outgoing = composePromptText(text, mode)
+      // Start listening before prompt resolves. A fast turn can already have ended by then.
+      const older = this.jobs.get(sessionId)
+      if (older) return rpcFail('quick-awake/pending', '该会话的小窗请求尚未完成，请稍后再发送。')
+      if (this.jobs.size >= 16) return rpcFail('quick-awake/pending', '等待中的小窗请求过多，请稍后再试。')
+      this.jobs.set(sessionId, job)
       const value = await this.ctx.sessionController.prompt({
-        requestId: randomUUID(),
+        requestId: job.id,
         sessionId: target.sessionId,
         mode: 'queue',
         content: [
@@ -812,22 +854,22 @@ export class QuickAwakeHost {
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, controller.signal)
       if (value && value.accepted === false) throw new Error('DSH did not accept the prompt.')
-      if (!current()) return { ok: true, value: { sessionId, detached: true } }
-      this.clearReply()
-      if (afterSeq === null) {
-        this.reply = { status: 'notice', sessionId, text: '已发送，无法定位本次回复，请在 DSH 查看。' }
+      const detached = !current()
+      if (this.disposed || (detached && !background)) return { ok: true, value: { sessionId, detached: true } }
+      if (!detached) this.clearReply()
+      this.results.delete(sessionId)
+      job.accepted = true
+      if (!detached) {
+        if (!busy) this.preview = { epoch: this.replyEpoch, sessionId, attempt: null, text: '', timer: null }
+        this.reply = { requestId: job.id, status: 'thinking', text: '', sessionId, title: job.title }
+        this.replyAbort = job.controller
         this.pushState()
-        return { ok: true, value: { sessionId } }
       }
-      const epoch = this.replyEpoch
-      if (!busy) this.preview = { epoch, sessionId, attempt: null, text: '', timer: null }
-      this.reply = { status: 'thinking', text: '', sessionId: target.sessionId, title: target.title || '' }
-      const replyAbort = new AbortController()
-      this.replyAbort = replyAbort
-      this.pushState()
-      void this.watchReply(epoch, target.sessionId, afterSeq, replyAbort.signal)
+      if (job.closed) this.completeTurn(job)
+      else if (afterSeq === null) this.finishJob(job, 'notice', '已发送，无法定位本次回复，请在 DSH 查看。')
+      else void this.watchReply(job, afterSeq)
       void this.refreshSessions()
-      return { ok: true, value: { sessionId: target.sessionId, title: target.title || '' } }
+      return { ok: true, value: { sessionId, requestId: job.id, title: job.title, detached } }
     } catch (error) {
       const code = typeof error?.code === 'string' ? error.code : ''
       const message = errorMessage(error)
@@ -847,71 +889,73 @@ export class QuickAwakeHost {
       }
       return rpcFail('quick-awake/send-failed', message || 'The prompt could not be sent.')
     } finally {
+      if (!job.accepted && this.jobs.get(sessionId) === job) this.jobs.delete(sessionId)
       clearTimeout(timer)
     }
   }
 
-  /** Watch the target session until it goes quiet, then publish its newest visible assistant text. */
-  async watchReply(epoch, sessionId, afterSeq, signal) {
-    const active = () => !signal.aborted && !this.disposed && epoch === this.replyEpoch && sessionId === this.target?.sessionId
-    let emptyIdle = 0
+  async watchReply(job, afterSeq) {
+    const { sessionId, controller: { signal } } = job
+    const active = () => !signal.aborted && !this.disposed && this.jobs.get(sessionId) === job
+    let idle = 0
     try {
-      for (let slice = 0; slice < REPLY_MAX_SLICES; slice++) {
+      for (let i = 0; i < REPLY_MAX_SLICES && active(); i++) {
+        const value = await this.ctx.sessionController.wait(
+          { sessionId, afterSeq, maxMessages: 32, timeoutMs: REPLY_WAIT_SLICE_MS }, signal)
         if (!active()) return
-        let value
-        try {
-          value = await this.ctx.sessionController.wait(
-            { sessionId, afterSeq, maxMessages: 4, timeoutMs: REPLY_WAIT_SLICE_MS },
-            signal,
-          )
-        } catch (error) {
-          if (!active()) return
-          this.setReplyFor(epoch, 'error', '获取回复失败：' + errorMessage(error))
-          return
+        if (value?.reason === 'timeout') continue
+        if (job.turn == null || !job.text) {
+          // Current DSH pages are chronological, unlike the newest-first wait output.
+          try {
+            const page = await this.ctx.sessionController.events(
+              { address: { kind: 'session', sessionId }, maxMessages: 200 },
+              AbortSignal.any([signal, AbortSignal.timeout(4000)]))
+            if (!active()) return
+            const history = { id: job.id }
+            for (const record of page?.records ?? []) observeTurn(history, record.event ?? record)
+            if (history.turn != null && (job.turn == null || job.turn === history.turn)) {
+              Object.assign(job, history, { mixed: job.mixed || history.mixed })
+            }
+          } catch { /* A missed page cannot establish ownership. */ }
         }
         if (!active()) return
-        const reason = value?.reason
-        if (reason === 'timeout') continue
-        const text = extractAssistantReply(value?.output?.records, 64000)
-        if (reason === 'input-required') {
-          this.setReplyFor(epoch, 'notice', text !== '' ? text + '\n（需要到 DSH 确认）' : '需要到 DSH 中确认后才能继续。')
+        if (value?.reason === 'input-required') {
+          this.finishJob(job, 'notice', '会话需要在 DSH 中确认后才能继续。')
           return
         }
-        if (text !== '') {
-          this.setReplyFor(epoch, 'done', text)
+        const result = resultFor(job, value?.output?.records)
+        if (result) { this.finishJob(job, result.status, result.text); return }
+        if (++idle >= 4) {
+          this.finishJob(job, 'notice', '无法确认回复归属或没有文字回复，请在 DSH 查看。')
           return
         }
-        if (reason === 'idle') {
-          // The prompt may have been admitted but the Agent has not flipped to
-          // running yet; give the turn a moment to start before declaring empty.
-          if (emptyIdle < 3) {
-            emptyIdle++
-            await new Promise(resolve => setTimeout(resolve, 450))
-            continue
-          }
-          this.setReplyFor(epoch, 'notice', '已发送，但没有收到文字回复；请到 DSH 查看。')
-          return
-        }
+        await new Promise(resolve => setTimeout(resolve, 450))
       }
-      this.setReplyFor(epoch, 'notice', '回复耗时较长，请到 DSH 查看。')
+      if (active()) this.finishJob(job, 'notice', '回复耗时较长，请到 DSH 查看。')
     } catch (error) {
-      if (active()) this.setReplyFor(epoch, 'error', '获取回复失败：' + errorMessage(error))
+      if (active()) this.finishJob(job, 'error', '获取回复失败：' + errorMessage(error))
     }
   }
 
-  setReplyFor(epoch, status, text) {
-    if (epoch !== this.replyEpoch || this.disposed) return
-    this.stopPreview()
-    const sessionId = this.reply?.sessionId ?? this.target?.sessionId ?? ''
-    const title = this.target?.sessionId === sessionId ? (this.target?.title ?? '') : (this.reply?.title ?? '')
-    const bounded = typeof text === 'string' ? text.slice(0, 64001) : ''
-    this.reply = { status, text: bounded, sessionId, title }
-    this.pushState()
-    // Titles are generated shortly after a turn; pick up a fresh one for the next paint.
-    if (status !== 'thinking') {
-      void this.refreshSessions()
+  finishJob(job, status, text) {
+    const { sessionId, title, id: requestId } = job
+    if (this.disposed || this.jobs.get(sessionId) !== job) return
+    this.jobs.delete(sessionId)
+    job.controller.abort()
+    const reply = { sessionId, title, requestId, status, text: text.slice(0, 64001) }
+    if (this.target?.sessionId === sessionId) {
+      this.stopPreview()
+      this.replyAbort = null
+      this.reply = reply
+      this.pushState()
       void this.refreshUsage(true)
     }
+    if (job.background) {
+      this.results.set(sessionId, reply)
+      if (this.results.size > 16) this.results.delete(this.results.keys().next().value)
+      this.sendToHelper({ type: 'completion', reply })
+    }
+    void this.refreshSessions()
   }
 
   async selectSession(sessionId) {
@@ -1107,7 +1151,12 @@ export class QuickAwakeHost {
     this.destroySocket()
     const child = this.helper
     this.helper = null
-    if (child) { try { child.kill() } catch { /* already gone */ } }
+    // Closing the bridge lets WinForms flush a pending 500 ms draft on exit.
+    if (child) {
+      const force = setTimeout(() => { if (child.exitCode == null) child.kill() }, 2000)
+      force.unref()
+      child.once('exit', () => clearTimeout(force))
+    }
     if (this.server) { try { this.server.close() } catch { /* already closed */ } }
     this.server = null
     this.serverPort = 0
@@ -1117,6 +1166,9 @@ export class QuickAwakeHost {
 
   dispose() {
     this.disposed = true
+    for (const job of this.jobs.values()) job.controller.abort()
+    this.jobs.clear()
+    this.results.clear()
     this.clearReply()
     if (this.restartTimer !== null) { clearTimeout(this.restartTimer); this.restartTimer = null }
     this.stopCompanion()
@@ -1135,6 +1187,7 @@ export class QuickAwakeHost {
  */
 export function apply(ctx, config = {}) {
   const host = new QuickAwakeHost(ctx, config)
+  ctx.on('session/event', (session, event) => host.onEvent(session, event), { global: true })
   ctx.on('agent/assistant-stream', event => host.onStream(event), { global: true })
   ctx.effect(() => {
     void host.start()
