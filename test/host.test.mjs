@@ -75,10 +75,12 @@ test('late acceptance cannot resurrect an old reply even after A-B-A', async () 
 
 test('preview only includes visible text and final result supersedes it', async () => {
   const gate = Promise.withResolvers()
-  const { host, view, frame, chunk } = setup({ wait: () => gate.promise })
+  const { host, view, frame, chunk, requests } = setup({ wait: () => gate.promise })
   await view('A')
   await host.submitText('test', 'A')
-  frame('A', { type: 'start' })
+  host.onEvent({ id: 'A' }, { type: 'turn/start', data: { turn: 7 } })
+  host.onEvent({ id: 'A' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: requests[0].requestId } } })
+  frame('A', { type: 'start', turn: 7 })
   chunk(0, 'hidden', 'reasoning-delta')
   chunk(1, 'tool', 'tool-call-delta')
   frame('B', { type: 'chunk', index: 2, chunk: { type: 'text-delta', text: 'B' } })
@@ -87,7 +89,7 @@ test('preview only includes visible text and final result supersedes it', async 
   assert.equal(host.reply.text, 'hello')
   chunk(3, 'late')
   const text = 'abc'.repeat(500)
-  const event = { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }
+  const event = { type: 'assistant/message', data: { turn: 7, message: { content: [{ type: 'text', text }] } } }
   gate.resolve({ reason: 'idle', output: { records: [{ event }] } })
   await delay(110)
   assert.equal(host.reply.text, text)
@@ -145,4 +147,61 @@ test('open request is only consumed once by an owner', async () => {
   assert.equal((await host.handleRpc(RPC.REPORT_ACTIVE, {}, null, {})).ok, false)
   assert.equal((await view('A')).value.openSession, 'A')
   assert.equal((await view('A')).value.openSession, null)
+})
+
+const start = turn => ({ type: 'turn/start', data: { turn } })
+const human = rpcId => ({ type: 'user/message', data: { source: { kind: 'user', rpcId } } })
+const answer = (turn, text) => ({ type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text }] } } })
+const end = (turn, kind = 'completed') => ({ type: 'turn/end', data: { turn, reason: { kind } } })
+
+test('background completion stays in A, can be recalled and is emitted once', async () => {
+  const { host, view, requests } = setup()
+  const wire = []
+  host.socket = { write(line) { wire.push(JSON.parse(line)) } }
+  await view('A')
+  await host.submitText('test', 'A', 'normal', undefined, true)
+  await view('B')
+  const id = requests[0].requestId
+  for (const ev of [start(4), human('other'), answer(4,'foreign'), end(4), start(5), human(id), answer(5,'mine'), end(5), end(5)]) {
+    host.onEvent({ id: 'A' }, ev)
+  }
+  assert.equal(host.snapshot().reply, null)
+  assert.equal(wire.filter(m => m.type === 'completion').length, 1)
+  await host.handleHelperMessage(host.socket, { type: 'request', method: 'recall', params: { sessionId: 'A', requestId: id } })
+  assert.equal(host.snapshot().reply.text, 'mine')
+  host.dispose()
+})
+
+test('history recovery ignores newer answers from the main window', async () => {
+  const gate = Promise.withResolvers()
+  let records = []
+  const { host, view, requests } = setup({ wait: () => gate.promise, events: async () => ({ records }) })
+  await view('A')
+  await host.submitText('x','A')
+  records = [start(1),human(requests[0].requestId),answer(1,'correct'),end(1),start(2),human('other'),answer(2,'wrong')].map(event => ({ event }))
+  gate.resolve({ reason: 'idle', output: { records: [{ event: answer(2,'wrong') }] } })
+  await delay(15)
+  assert.equal(host.reply.text, 'correct')
+})
+
+test('early turn end before prompt ACK and mixed prompts are handled conservatively', async () => {
+  for (const mixed of [false,true]) {
+    const { host, view } = setup({ prompt: async ({ requestId }) => {
+      for (const event of [start(1), human(requestId), ...(mixed ? [human('other')] : []), answer(1,'private'),end(1)]) host.onEvent({ id:'A' },event)
+      return { accepted:true }
+    } })
+    await view('A')
+    await host.submitText('x','A')
+    assert.equal(host.reply.status, mixed ? 'notice' : 'done')
+    assert.equal(host.reply.text.includes('private'), !mixed)
+  }
+})
+
+test('unmatched assistant text never triggers a completion success', async () => {
+  const { host, view } = setup({ wait: async () => ({ reason:'idle', output:{ records:[answer(7,'other')] } }) })
+  await view('A')
+  await host.submitText('x','A')
+  await delay(1500)
+  assert.equal(host.reply.status, 'notice')
+  assert.doesNotMatch(host.reply.text,/other/)
 })
